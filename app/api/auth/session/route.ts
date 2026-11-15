@@ -38,13 +38,33 @@ export async function GET(request: Request) {
         maxAge: 0,
         expires: new Date(0),
       })
+      response.cookies.set({
+        name: "nanotophea_ui",
+        value: "",
+        httpOnly: false,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: "lax",
+        path: "/",
+        maxAge: 0,
+        expires: new Date(0),
+      })
       return response
     }
 
-    return NextResponse.json({
+    const response = NextResponse.json({
       user: validated.user,
       token,
     })
+    response.cookies.set({
+      name: "nanotophea_ui",
+      value: "1",
+      httpOnly: false,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 7,
+    })
+    return response
   } catch (error) {
     console.error("[auth/session]", error instanceof Error ? error.message : error)
     return NextResponse.json({ user: null, token: null })

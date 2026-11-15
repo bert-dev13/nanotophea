@@ -2,30 +2,18 @@
 
 import dynamic from "next/dynamic"
 import { useEffect, useRef, useState } from "react"
-import { Box, ImageIcon } from "lucide-react"
+import {
+  MolecularViewerChunkLoading,
+  MolecularViewerLoading,
+} from "@/components/study/MolecularViewerLoading"
 import { useVisibilityOnce } from "@/lib/hooks/useVisibilityOnce"
-
-const CompoundStructure2D = dynamic(
-  () => import("@/lib/mol2d").then((m) => m.CompoundStructure2D),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="tea-dash-viewer-skel" style={{ height: 160 }} aria-busy="true">
-        Loading 2D structure…
-      </div>
-    ),
-  },
-)
+import { prefetchPdbText } from "@/lib/scientific/pdbClientCache"
 
 const CompoundViewer3D = dynamic(
   () => import("@/lib/mol3d").then((m) => m.CompoundViewer3D),
   {
     ssr: false,
-    loading: () => (
-      <div className="tea-dash-viewer-skel" style={{ height: 220 }} aria-busy="true">
-        Loading 3D molecular viewer…
-      </div>
-    ),
+    loading: () => <MolecularViewerChunkLoading height={220} kind="structure" />,
   },
 )
 
@@ -33,20 +21,16 @@ const ProteinViewer3D = dynamic(
   () => import("@/lib/mol3d").then((m) => m.ProteinViewer3D),
   {
     ssr: false,
-    loading: () => (
-      <div className="tea-dash-viewer-skel" style={{ height: 280 }} aria-busy="true">
-        Loading protein viewer…
-      </div>
-    ),
+    loading: () => <MolecularViewerChunkLoading height={280} kind="protein" />,
   },
 )
 
-/** Delay before auto-starting 3D after the section is visible (ms). Lets 2D paint first. */
-const AUTO_3D_DELAY_MS = 900
+/** Delay before auto-starting ligand 3D after the section is visible (ms). */
+const AUTO_LIGAND_3D_DELAY_MS = 900
 
 /**
  * Ligand molecular structure — visibility-aware.
- * 2D loads first (lightweight PubChem PNG + shared cache).
+ * Single viewer with built-in 2D/3D toggle (no duplicate 2D block).
  * 3Dmol/WebGL starts after a short idle delay so it does not block the page.
  */
 export function DeferredCompoundViewer({
@@ -63,7 +47,6 @@ export function DeferredCompoundViewer({
   const rootRef = useRef<HTMLDivElement>(null)
   const active = useVisibilityOnce(rootRef)
   const [load3d, setLoad3d] = useState(false)
-  const twoDHeight = Math.min(200, Math.max(140, Math.round(height * 0.55)))
 
   useEffect(() => {
     if (!active) {
@@ -78,9 +61,9 @@ export function DeferredCompoundViewer({
     let idleId: number | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     if (typeof ric === "function") {
-      idleId = ric(start, { timeout: AUTO_3D_DELAY_MS })
+      idleId = ric(start, { timeout: AUTO_LIGAND_3D_DELAY_MS })
     } else {
-      timer = setTimeout(start, AUTO_3D_DELAY_MS)
+      timer = setTimeout(start, AUTO_LIGAND_3D_DELAY_MS)
     }
     return () => {
       cancelled = true
@@ -92,78 +75,60 @@ export function DeferredCompoundViewer({
   }, [active, cid])
 
   return (
-    <div ref={rootRef} className="molecular-structure-auto space-y-3">
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">2D Structure</h4>
-          <span className="text-[10px] font-mono text-slate-500">CID {cid}</span>
-        </div>
-        {active ? (
-          <CompoundStructure2D cid={cid} name={name} height={twoDHeight} />
-        ) : (
-          <div className="deferred-mol-gate" style={{ minHeight: twoDHeight }} aria-busy="true">
-            <ImageIcon size={18} aria-hidden />
-            <div>
-              <strong>2D structure</strong>
-              <p>Loads when this section is on screen.</p>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <div className="space-y-1.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">3D Structure</h4>
-          {active && !load3d ? (
-            <button
-              type="button"
-              className="phyto-select"
-              data-on="false"
-              onClick={() => setLoad3d(true)}
-            >
-              Open interactive 3D now
+    <div ref={rootRef} className="molecular-structure-auto">
+      {!active ? (
+        <MolecularViewerLoading
+          phase="loading"
+          kind="structure"
+          height={height}
+          message="Loading molecular structure…"
+          detail={`2D / 3D viewer for CID ${cid} starts when this section is on screen.`}
+        />
+      ) : load3d ? (
+        <CompoundViewer3D key={cid} cid={cid} name={name} height={height} quiet={quiet} />
+      ) : (
+        <MolecularViewerLoading
+          phase="preparing"
+          kind="structure"
+          height={Math.min(height, 160)}
+          message="Preparing 3D visualization…"
+          detail="Page stays interactive while the viewer is scheduled."
+          action={
+            <button type="button" className="phyto-select" data-on="false" onClick={() => setLoad3d(true)}>
+              Open now
             </button>
-          ) : null}
-        </div>
-        {!active ? (
-          <div className="deferred-mol-gate" style={{ minHeight: height }} aria-busy="true">
-            <ImageIcon size={18} aria-hidden />
-            <div>
-              <strong>3D structure</strong>
-              <p>Interactive viewer starts after 2D is ready.</p>
-            </div>
-          </div>
-        ) : load3d ? (
-          <CompoundViewer3D key={cid} cid={cid} name={name} height={height} quiet={quiet} prefer2dWhileLoading />
-        ) : (
-          <div className="deferred-mol-gate" style={{ minHeight: Math.min(height, 160) }} aria-busy="true">
-            <ImageIcon size={18} aria-hidden />
-            <div>
-              <strong>Preparing 3D…</strong>
-              <p>Page stays interactive while the 3D viewer is scheduled.</p>
-            </div>
-          </div>
-        )}
-      </div>
+          }
+        />
+      )}
     </div>
   )
 }
 
-/** Protein 3D — loads when visible, after a short idle delay to keep navigation responsive. */
+/**
+ * Protein 3D — visibility-aware with short idle gate so list interaction stays responsive.
+ * Keeps one ProteinViewer3D instance alive across pdbId/chain changes.
+ */
 export function DeferredProteinViewer({
   pdbId,
   name,
   height = 300,
   quiet = true,
+  chains,
 }: {
   pdbId: string
   name: string
   height?: number
   quiet?: boolean
+  chains?: string[]
 }) {
   const rootRef = useRef<HTMLDivElement>(null)
-  const active = useVisibilityOnce(rootRef)
+  const active = useVisibilityOnce(rootRef, { activateImmediately: false, rootMargin: "240px 0px" })
   const [load3d, setLoad3d] = useState(false)
+  const chainKey = (chains ?? []).join(",")
+
+  useEffect(() => {
+    prefetchPdbText(pdbId, chains)
+  }, [pdbId, chainKey, chains])
 
   useEffect(() => {
     if (!active) {
@@ -178,9 +143,9 @@ export function DeferredProteinViewer({
     let idleId: number | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     if (typeof ric === "function") {
-      idleId = ric(start, { timeout: AUTO_3D_DELAY_MS })
+      idleId = ric(start, { timeout: 700 })
     } else {
-      timer = setTimeout(start, AUTO_3D_DELAY_MS)
+      timer = setTimeout(start, 400)
     }
     return () => {
       cancelled = true
@@ -189,18 +154,18 @@ export function DeferredProteinViewer({
       }
       if (timer) clearTimeout(timer)
     }
-  }, [active, pdbId])
+  }, [active, pdbId, chainKey])
 
   if (!active) {
     return (
       <div ref={rootRef}>
-        <div className="deferred-mol-gate" style={{ minHeight: height }} aria-busy="true">
-          <Box size={18} aria-hidden />
-          <div>
-            <strong>Protein structure</strong>
-            <p>3D viewer for {pdbId} loads when this section is visible.</p>
-          </div>
-        </div>
+        <MolecularViewerLoading
+          phase="loading"
+          kind="protein"
+          height={height}
+          message="Loading protein structure…"
+          detail={`3D viewer for ${pdbId} starts when this section is visible.`}
+        />
       </div>
     )
   }
@@ -208,23 +173,26 @@ export function DeferredProteinViewer({
   if (!load3d) {
     return (
       <div ref={rootRef}>
-        <div className="deferred-mol-gate" style={{ minHeight: Math.min(height, 160) }} aria-busy="true">
-          <Box size={18} aria-hidden />
-          <div>
-            <strong>Preparing protein 3D…</strong>
-            <p>PDB {pdbId} — viewer starts shortly without blocking the page.</p>
-          </div>
-          <button type="button" className="phyto-select" data-on="false" onClick={() => setLoad3d(true)}>
-            Open now
-          </button>
-        </div>
+        <MolecularViewerLoading
+          phase="preparing"
+          kind="protein"
+          height={Math.min(height, 160)}
+          message="Preparing 3D visualization…"
+          detail={`PDB ${pdbId} — open the interactive viewer.`}
+          action={
+            <button type="button" className="phyto-select" data-on="false" onClick={() => setLoad3d(true)}>
+              Open now
+            </button>
+          }
+        />
       </div>
     )
   }
 
   return (
     <div ref={rootRef}>
-      <ProteinViewer3D key={pdbId} pdbId={pdbId} name={name} height={height} quiet={quiet} />
+      {/* Stable instance — pdbId/chains changes update the model in place */}
+      <ProteinViewer3D pdbId={pdbId} name={name} height={height} quiet={quiet} chains={chains} highlightChain={chains?.[0]} />
     </div>
   )
 }

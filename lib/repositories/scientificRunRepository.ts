@@ -37,6 +37,7 @@ import {
   mapAdmetRun,
   mapDockingPair,
   mapDockingRun,
+  mapDockingRunListRow,
   mapPredictionRun,
   parseJson,
 } from "@/lib/repositories/mysqlMappers"
@@ -654,10 +655,39 @@ export async function listAllDockingRuns(studyId: string): Promise<DockingRun[]>
   return allRuns
 }
 
-export async function getDockingRun(studyId: string, id: string): Promise<DockingRun | null> {
-  const row = await queryOne(`SELECT * FROM docking_runs WHERE study_id = ? AND id = ?`, [studyId, id])
+/**
+ * Load one docking run. Pass `{ includePoseModel: false }` for lightweight detail
+ * (modes + interactions without the large Vina pose blob). Pose is fetched when the 3D tab opens.
+ */
+export async function getDockingRun(
+  studyId: string,
+  id: string,
+  options?: { includePoseModel?: boolean },
+): Promise<DockingRun | null> {
+  const includePose = options?.includePoseModel !== false
+  if (includePose) {
+    const row = await queryOne(`SELECT * FROM docking_runs WHERE study_id = ? AND id = ?`, [studyId, id])
+    if (!row) return null
+    return mapDockingRun(row)
+  }
+  const row = await queryOne(
+    `SELECT id, study_id, pair_id, run_name, compound_id, protein_id, vina_version,
+      receptor_pdb_id, ligand_name, ligand_pubchem_cid, exhaustiveness, num_modes,
+      energy_range, search_box, modes, best_binding_affinity_kcal_mol, selected_mode,
+      interactions, interacting_residues, interaction_notes, source_file_name,
+      pose_file_name, NULL as pose_model, ligand_source, receptor_source, docking_profile_id,
+      docking_profile_version, research_target, actual_docking_receptor,
+      structure_source, structure_id, structure_method, receptor_uniprot,
+      receptor_chains, reference_entity, binding_site_source, grid_derivation,
+      grid_center, grid_size, model_source, model_version, model_confidence,
+      binding_site_validation_method, execution_status, completed_at, status,
+      provenance, notes, created_at, updated_at, created_by, updated_by,
+      COALESCE(JSON_LENGTH(modes), 0) AS modes_count
+     FROM docking_runs WHERE study_id = ? AND id = ?`,
+    [studyId, id],
+  )
   if (!row) return null
-  return mapDockingRun(row)
+  return mapDockingRunListRow(row, true)
 }
 
 export async function updateDockingRun(
@@ -786,9 +816,67 @@ export async function updateDockingRun(
   return updated
 }
 
+/**
+ * Lightweight docking rows for workflow readiness — no modes JSON, no pose payloads.
+ */
+export async function listDockingReadinessSummary(studyId: string): Promise<{
+  runs: Array<{
+    compoundId: string
+    proteinId: string
+    status?: string
+    dockingStatus?: string
+    modesCount: number
+    bestBindingAffinityKcalMol: number | null
+  }>
+  skipped: Array<{
+    compoundId: string
+    proteinId: string
+    status: string
+    dockingStatus: string
+  }>
+}> {
+  const [runRows, skippedPairs] = await Promise.all([
+    query(
+      `SELECT compound_id, protein_id, status, execution_status,
+              best_binding_affinity_kcal_mol,
+              COALESCE(JSON_LENGTH(modes), 0) AS modes_count
+       FROM docking_runs
+       WHERE study_id = ?
+       ORDER BY completed_at DESC, created_at DESC`,
+      [studyId],
+    ),
+    query(
+      `SELECT compound_id, protein_id, status
+       FROM docking_pairs
+       WHERE study_id = ? AND status = 'SKIPPED'`,
+      [studyId],
+    ),
+  ])
+
+  return {
+    runs: runRows.map((row: Record<string, unknown>) => ({
+      compoundId: String(row.compound_id),
+      proteinId: String(row.protein_id),
+      status: row.status != null ? String(row.status) : undefined,
+      dockingStatus: row.execution_status != null ? String(row.execution_status) : undefined,
+      modesCount: Number(row.modes_count) || 0,
+      bestBindingAffinityKcalMol:
+        row.best_binding_affinity_kcal_mol == null
+          ? null
+          : Number(row.best_binding_affinity_kcal_mol),
+    })),
+    skipped: skippedPairs.map((row: Record<string, unknown>) => ({
+      compoundId: String(row.compound_id),
+      proteinId: String(row.protein_id),
+      status: "SKIPPED",
+      dockingStatus: "SKIPPED",
+    })),
+  }
+}
+
 export async function listDockingOutcomes(
   studyId: string,
-  options?: { includePoseModel?: boolean }
+  options?: { includePoseModel?: boolean; includeModes?: boolean }
 ): Promise<{
   completed: DockingRun[]
   skipped: SkippedDockingPair[]
@@ -796,9 +884,11 @@ export async function listDockingOutcomes(
   runsByPair: Record<string, DockingRun[]>
   pairs: DockingPair[]
 }> {
+  // Default: omit modes/interactions/pose blobs. Pair detail loads full run via getDockingRun.
   const runFields = options?.includePoseModel
     ? "*"
-    : `id, study_id, pair_id, run_name, compound_id, protein_id, vina_version,
+    : options?.includeModes
+      ? `id, study_id, pair_id, run_name, compound_id, protein_id, vina_version,
        receptor_pdb_id, ligand_name, ligand_pubchem_cid, exhaustiveness, num_modes,
        energy_range, search_box, modes, best_binding_affinity_kcal_mol, selected_mode,
        interactions, interacting_residues, interaction_notes, source_file_name,
@@ -808,15 +898,40 @@ export async function listDockingOutcomes(
        receptor_chains, reference_entity, binding_site_source, grid_derivation,
        grid_center, grid_size, model_source, model_version, model_confidence,
        binding_site_validation_method, execution_status, completed_at, status,
-       provenance, notes, created_at, updated_at, created_by, updated_by`
+       provenance, notes, created_at, updated_at, created_by, updated_by,
+       COALESCE(JSON_LENGTH(modes), 0) AS modes_count`
+      : `id, study_id, pair_id, run_name, compound_id, protein_id, vina_version,
+       receptor_pdb_id, ligand_name, ligand_pubchem_cid, exhaustiveness, num_modes,
+       energy_range, search_box, NULL as modes, best_binding_affinity_kcal_mol, selected_mode,
+       NULL as interactions, interacting_residues, interaction_notes, source_file_name,
+       pose_file_name, NULL as pose_model, ligand_source, receptor_source, docking_profile_id,
+       docking_profile_version, research_target, actual_docking_receptor,
+       structure_source, structure_id, structure_method, receptor_uniprot,
+       receptor_chains, reference_entity, binding_site_source, grid_derivation,
+       grid_center, grid_size, model_source, model_version, model_confidence,
+       binding_site_validation_method, execution_status, completed_at, status,
+       provenance, notes, created_at, updated_at, created_by, updated_by,
+       COALESCE(JSON_LENGTH(modes), 0) AS modes_count`
 
   const [runRows, pairRows] = await Promise.all([
     query(`SELECT ${runFields} FROM docking_runs WHERE study_id = ? ORDER BY completed_at DESC, created_at DESC`, [studyId]),
-    query(`SELECT * FROM docking_pairs WHERE study_id = ? ORDER BY created_at ASC`, [studyId]),
+    query(
+      `SELECT id, study_id, compound_id, protein_id, compound_name, target_id, target_name, status,
+              created_at, updated_at, created_by, updated_by
+       FROM docking_pairs WHERE study_id = ? ORDER BY created_at ASC`,
+      [studyId],
+    ),
   ])
 
   const pairs: DockingPair[] = pairRows.map(mapDockingPair)
-  const allRuns: DockingRun[] = runRows.map(mapDockingRun)
+  const allRuns: DockingRun[] = []
+  for (const row of runRows) {
+    try {
+      allRuns.push(mapDockingRunListRow(row, Boolean(options?.includeModes || options?.includePoseModel)))
+    } catch (error) {
+      console.warn("[docking] skipped unreadable docking_runs row", row?.id, error)
+    }
+  }
   const skipped: SkippedDockingPair[] = []
 
   // Check skipped pairs

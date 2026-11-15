@@ -3,6 +3,7 @@ export type DockingJobStatus = "waiting" | "preparing" | "running" | "completed"
 export type DockingStage =
   | "Preparing ligand"
   | "Preparing receptor"
+  | "Generating PDBQT"
   | "Running AutoDock Vina"
   | "Processing results"
   | "Completed"

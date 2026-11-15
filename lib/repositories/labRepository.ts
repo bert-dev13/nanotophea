@@ -227,6 +227,30 @@ export async function updateLabDataset(
     fields.push("dataset_name = ?")
     params.push(patch.datasetName)
   }
+  if (patch.endpointType !== undefined) {
+    fields.push("endpoint_type = ?")
+    params.push(patch.endpointType ?? null)
+  }
+  if (patch.formulationId !== undefined) {
+    fields.push("formulation_id = ?")
+    params.push(patch.formulationId ?? null)
+  }
+  if (patch.compoundId !== undefined) {
+    fields.push("compound_id = ?")
+    params.push(patch.compoundId ?? null)
+  }
+  if (patch.cellLineId !== undefined) {
+    fields.push("cell_line_id = ?")
+    params.push(patch.cellLineId ?? null)
+  }
+  if (patch.cellLineName !== undefined) {
+    fields.push("cell_line_name = ?")
+    params.push(patch.cellLineName ?? null)
+  }
+  if (patch.proteinId !== undefined) {
+    fields.push("protein_id = ?")
+    params.push(patch.proteinId ?? null)
+  }
   if (patch.datePerformed !== undefined) {
     fields.push("date_performed = ?")
     params.push(patch.datePerformed)
@@ -242,6 +266,10 @@ export async function updateLabDataset(
   if (patch.operatorName !== undefined) {
     fields.push("operator_name = ?")
     params.push(patch.operatorName ?? null)
+  }
+  if (patch.concentrationUnit !== undefined) {
+    fields.push("concentration_unit = ?")
+    params.push(patch.concentrationUnit ?? null)
   }
   if (patch.kitName !== undefined) {
     fields.push("kit_name = ?")
@@ -448,6 +476,237 @@ export async function deleteLabReplicate(
     actor.id,
     datasetId,
   ])
+}
+
+/**
+ * Persist a DPPH/LDH assay dataset and its raw replicates in one MySQL transaction.
+ * Replaces prior replicates for the dataset to avoid orphans and duplicate R1–R3 rows.
+ */
+export async function saveLabAssayWithReplicates(
+  studyId: string,
+  actor: Actor,
+  raw: LabDatasetInput,
+  replicateRows: Array<
+    Pick<
+      LabReplicateInput,
+      "treatmentCode" | "replicateCode" | "replicateN" | "concentration" | "concentrationUnit" | "measurements" | "notes"
+    >
+  >,
+  options?: { existingDatasetId?: string },
+): Promise<{ dataset: LabDataset; replicates: LabReplicate[] }> {
+  if (!replicateRows.length) {
+    throw new Error("Enter at least one absorbance measurement before saving.")
+  }
+
+  const input = await validateLabDatasetInput(studyId, raw)
+  const now = new Date().toISOString()
+  const existingId = options?.existingDatasetId?.trim() || undefined
+
+  let existing: LabDataset | null = null
+  if (existingId) {
+    existing = await getLabDataset(studyId, existingId)
+    if (!existing) throw new Error("The laboratory dataset to update was not found.")
+    if (existing.assayType !== input.assayType) {
+      throw new Error("Cannot change assay type when updating a laboratory dataset.")
+    }
+  }
+
+  const datasetId = existing?.id ?? generateDocId()
+  const record = LabDatasetSchema.parse({
+    ...input,
+    id: datasetId,
+    studyId,
+    assay: input.assayType,
+    protocolReference: input.protocolReference || "",
+    treatmentSummaries: input.treatmentSummaries ?? [],
+    observations: input.observations ?? [],
+    status: input.status ?? "final",
+    provenance: {
+      ...input.provenance,
+      evidenceClass: input.provenance.evidenceClass,
+      operatorId: actor.id,
+      recordedAt: input.provenance.recordedAt || existing?.provenance.recordedAt || now,
+    },
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+    createdBy: existing?.createdBy ?? actor.id,
+    updatedBy: actor.id,
+  })
+
+  const replicates: LabReplicate[] = replicateRows.map((row) => {
+    const repCode =
+      row.replicateCode ?? (row.replicateN ? replicateCodeFromN(row.replicateN) : "R1")
+    const replicateN = row.replicateN ?? (repCode === "R1" ? 1 : repCode === "R2" ? 2 : 3)
+    return LabReplicateSchema.parse({
+      id: `${datasetId}_${row.treatmentCode}_${repCode}`,
+      datasetId,
+      studyId,
+      treatmentCode: row.treatmentCode,
+      replicateCode: repCode,
+      replicateN,
+      concentration: row.concentration,
+      concentrationUnit: row.concentrationUnit,
+      measurements: row.measurements ?? {},
+      notes: row.notes,
+      dataClass: "RAW_EXPERIMENTAL" as const,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: actor.id,
+      updatedBy: actor.id,
+    })
+  })
+
+  // Guard against accidental duplicate treatment/rep pairs in one submission.
+  const seen = new Set<string>()
+  for (const row of replicates) {
+    if (seen.has(row.id)) {
+      throw new Error(`Duplicate replicate ${row.treatmentCode} ${row.replicateCode} in this submission.`)
+    }
+    seen.add(row.id)
+  }
+
+  await transaction(async (conn) => {
+    if (existing) {
+      await conn.execute(
+        `UPDATE laboratory_datasets SET
+          dataset_name = ?, endpoint_type = ?, formulation_id = ?, compound_id = ?,
+          cell_line_id = ?, cell_line_name = ?, protein_id = ?, laboratory_name = ?,
+          date_performed = ?, protocol_reference = ?, kit_name = ?, kit_manufacturer = ?,
+          instrument = ?, wavelength_nm = ?, operator_name = ?, outsourced_lab = ?,
+          concentration_unit = ?, control_t1_detail = ?, control_t2_detail = ?,
+          treatment_summaries = ?, observations = ?, ic50 = ?, characterization = ?,
+          status = ?, provenance = ?, notes = ?, updated_at = ?, updated_by = ?
+        WHERE study_id = ? AND id = ?`,
+        [
+          record.datasetName,
+          record.endpointType ?? null,
+          record.formulationId ?? null,
+          record.compoundId ?? null,
+          record.cellLineId ?? null,
+          record.cellLineName ?? null,
+          record.proteinId ?? null,
+          record.laboratoryName,
+          record.datePerformed,
+          record.protocolReference,
+          record.kitName ?? null,
+          record.kitManufacturer ?? null,
+          record.instrument ?? null,
+          record.wavelengthNm ?? null,
+          record.operatorName ?? null,
+          record.outsourcedLab ? 1 : 0,
+          record.concentrationUnit ?? null,
+          record.controlT1Detail ?? null,
+          record.controlT2Detail ?? null,
+          toJson(record.treatmentSummaries),
+          toJson(record.observations),
+          toJson(record.ic50),
+          toJson(record.characterization),
+          record.status,
+          toJson(record.provenance),
+          record.notes ?? null,
+          record.updatedAt,
+          record.updatedBy,
+          studyId,
+          datasetId,
+        ],
+      )
+    } else {
+      await conn.execute(
+        `INSERT INTO laboratory_datasets (
+          id, study_id, assay_type, dataset_name, endpoint_type, formulation_id,
+          compound_id, cell_line_id, cell_line_name, protein_id, laboratory_name,
+          date_performed, protocol_reference, kit_name, kit_manufacturer, instrument,
+          wavelength_nm, operator_name, outsourced_lab, concentration_unit,
+          control_t1_detail, control_t2_detail, treatment_summaries, observations,
+          ic50, characterization, status, provenance, notes, created_at, updated_at,
+          created_by, updated_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.id,
+          studyId,
+          record.assayType,
+          record.datasetName,
+          record.endpointType ?? null,
+          record.formulationId ?? null,
+          record.compoundId ?? null,
+          record.cellLineId ?? null,
+          record.cellLineName ?? null,
+          record.proteinId ?? null,
+          record.laboratoryName,
+          record.datePerformed,
+          record.protocolReference,
+          record.kitName ?? null,
+          record.kitManufacturer ?? null,
+          record.instrument ?? null,
+          record.wavelengthNm ?? null,
+          record.operatorName ?? null,
+          record.outsourcedLab ? 1 : 0,
+          record.concentrationUnit ?? null,
+          record.controlT1Detail ?? null,
+          record.controlT2Detail ?? null,
+          toJson(record.treatmentSummaries),
+          toJson(record.observations),
+          toJson(record.ic50),
+          toJson(record.characterization),
+          record.status,
+          toJson(record.provenance),
+          record.notes ?? null,
+          record.createdAt,
+          record.updatedAt,
+          record.createdBy,
+          record.updatedBy,
+        ],
+      )
+    }
+
+    await conn.execute(
+      `DELETE FROM laboratory_replicates WHERE study_id = ? AND dataset_id = ?`,
+      [studyId, datasetId],
+    )
+
+    if (replicates.length) {
+      const placeholders = replicates.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ")
+      const values: Array<string | number | null> = []
+      for (const row of replicates) {
+        values.push(
+          row.id,
+          row.datasetId,
+          row.studyId,
+          row.treatmentCode,
+          row.replicateCode,
+          row.replicateN ?? null,
+          row.concentration ?? null,
+          row.concentrationUnit ?? null,
+          toJson(row.measurements),
+          row.notes ?? null,
+          row.dataClass,
+          row.createdAt,
+          row.updatedAt,
+          row.createdBy,
+          row.updatedBy ?? null,
+        )
+      }
+      await conn.execute(
+        `INSERT INTO laboratory_replicates (
+          id, dataset_id, study_id, treatment_code, replicate_code, replicate_n,
+          concentration, concentration_unit, measurements, notes, data_class,
+          created_at, updated_at, created_by, updated_by
+        ) VALUES ${placeholders}`,
+        values,
+      )
+    }
+  })
+
+  await writeAuditLog({
+    studyId,
+    actorId: actor.id,
+    action: existing ? "labDataset.update" : "labDataset.create",
+    entityType: "labDataset",
+    entityId: datasetId,
+    meta: { replicates: replicates.length, assay: record.assayType },
+  })
+
+  return { dataset: record, replicates }
 }
 
 export async function saveDerivedAssaySummaries(

@@ -8,6 +8,8 @@ export interface ParsedChatRequest {
   intent: "chat" | "draft" | "interpret"
   page: AiPageContext
   messages: AiChatMessage[]
+  /** When true, regenerate AI interpretation even if a matching cache exists. */
+  force?: boolean
 }
 
 export function parseChatRequest(input: unknown): { ok: true; data: ParsedChatRequest } | { ok: false; error: string } {
@@ -36,7 +38,8 @@ export function parseChatRequest(input: unknown): { ok: true; data: ParsedChatRe
     return { ok: false, error: "Enter a question about this study." }
   }
 
-  return { ok: true, data: { studyId, intent, page: readPage(body.page), messages } }
+  const force = body.force === true
+  return { ok: true, data: { studyId, intent, page: readPage(body.page), messages, force } }
 }
 
 function readMessages(body: Record<string, unknown>): AiChatMessage[] {

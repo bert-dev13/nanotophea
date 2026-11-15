@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useId, useMemo, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { useRouter } from "next/navigation"
 import {
   Activity,
@@ -84,11 +85,27 @@ export function StudiesHome() {
   const [sortBy, setSortBy] = useState<SortOption>("updated")
   const [studyToDelete, setStudyToDelete] = useState<Study | null>(null)
   const [feedbackMessage, setFeedbackMessage] = useState<{ type: "success" | "error"; text: string } | null>(null)
+  const [analysisSuccess, setAnalysisSuccess] = useState<{ study: string } | null>(null)
+  const [portalReady, setPortalReady] = useState(false)
   const titleId = useId()
+  const analysisSuccessTitleId = useId()
 
   useEffect(() => {
     setProgressReady(true)
+    setPortalReady(true)
   }, [])
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get("analysisComplete") !== "1") return
+    const study = params.get("study")?.trim() || "Investigation"
+    setAnalysisSuccess({ study })
+    setFeedbackMessage({
+      type: "success",
+      text: `Analysis completed successfully for ${study}.`,
+    })
+    router.replace("/", { scroll: false })
+  }, [router])
 
   const handleConfirmDelete = async (studyId: string) => {
     try {
@@ -160,17 +177,25 @@ export function StudiesHome() {
     return result
   }, [studies, activeTab, searchQuery, sortBy])
 
-  const openStudy = async (studyId: string) => {
-    setOpeningId(studyId)
+  const openStudy = (studyId: string) => {
     setFormError(null)
-    try {
-      await selectStudy(studyId)
-      const step = WORKFLOW_STEPS[readWorkflowProgress(studyId)] ?? WORKFLOW_STEPS[0]
-      router.push(studyPath(studyId, step.id))
-    } catch (e) {
-      setFormError(e instanceof Error ? e.message : "Could not open the study")
-      setOpeningId(null)
+    const step = WORKFLOW_STEPS[readWorkflowProgress(studyId)] ?? WORKFLOW_STEPS[0]
+    const destination = studyPath(studyId, step.id)
+
+    // Already the active investigation — navigate immediately, no spinner.
+    if (activeStudy?.id === studyId) {
+      router.push(destination)
+      return
     }
+
+    // Switching studies: select synchronously in provider, navigate without waiting on membership.
+    setOpeningId(studyId)
+    void selectStudy(studyId)
+      .catch((e) => {
+        setFormError(e instanceof Error ? e.message : "Could not open the study")
+      })
+      .finally(() => setOpeningId(null))
+    router.push(destination)
   }
 
   return (
@@ -385,6 +410,42 @@ export function StudiesHome() {
         onConfirmDelete={handleConfirmDelete}
       />
 
+      {portalReady && analysisSuccess
+        ? createPortal(
+            <div
+              className="nano-modal-back"
+              role="presentation"
+              style={{ zIndex: 10050 }}
+              onMouseDown={(event) => {
+                if (event.target === event.currentTarget) setAnalysisSuccess(null)
+              }}
+            >
+              <div
+                className="nano-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={analysisSuccessTitleId}
+                style={{ width: "min(100%, 26rem)", textAlign: "center" }}
+              >
+                <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300">
+                  <CheckCircle2 size={24} aria-hidden />
+                </div>
+                <h2 id={analysisSuccessTitleId}>Analysis completed successfully</h2>
+                <p>
+                  {analysisSuccess.study} has finished Analysis &amp; Interpretation. You can reopen it anytime from All
+                  Studies.
+                </p>
+                <div className="nano-modal-form" style={{ gridTemplateColumns: "1fr", marginTop: "1rem" }}>
+                  <button type="button" className="phyto-continue" onClick={() => setAnalysisSuccess(null)}>
+                    Continue to All Studies
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+
       {error && !creating ? (
         <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-4 text-xs text-rose-200">
           {error}
@@ -397,12 +458,22 @@ export function StudiesHome() {
         </div>
       ) : null}
 
-      {/* Studies Grid Content */}
+      {/* Studies Grid Content — header/filters already visible above while catalog loads */}
       {loading ? (
-        <div className="flex flex-col items-center justify-center py-20 text-[var(--muted-foreground)] space-y-3">
-          <Loader2 size={32} className="animate-spin text-emerald-500" />
-          <p className="text-sm">Loading research studies catalog…</p>
-        </div>
+        <ul className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 list-none p-0 m-0" aria-busy="true" aria-label="Loading studies">
+          {Array.from({ length: 3 }).map((_, i) => (
+            <li
+              key={`skeleton-${i}`}
+              className="rounded-2xl border border-[var(--border)] bg-[var(--surface-secondary)]/60 p-5 space-y-3 animate-pulse"
+            >
+              <div className="h-3 w-20 rounded bg-[var(--border)]" />
+              <div className="h-5 w-3/4 rounded bg-[var(--border)]" />
+              <div className="h-3 w-full rounded bg-[var(--border)]" />
+              <div className="h-3 w-2/3 rounded bg-[var(--border)]" />
+              <div className="mt-4 h-8 w-28 rounded-lg bg-[var(--border)]" />
+            </li>
+          ))}
+        </ul>
       ) : filteredStudies.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface-secondary)]/50 p-12 text-center space-y-3">
           <FolderKanban size={36} className="mx-auto text-[var(--muted-foreground)] opacity-60" />
@@ -684,7 +755,11 @@ function StudyCard({
           {/* Bottom Action Button */}
           <div className="pt-2 flex items-center justify-between">
             <span className="text-[11px] text-[var(--muted-foreground)]">
-              {opening ? "Switching investigation…" : "Click to view workflow"}
+              {opening
+                ? "Switching investigation…"
+                : current
+                  ? "Current investigation"
+                  : "Click to view workflow"}
             </span>
             <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600 dark:text-emerald-400 group-hover:text-emerald-500 transition-colors">
               {opening ? (
@@ -694,7 +769,7 @@ function StudyCard({
                 </>
               ) : (
                 <>
-                  <span>Resume</span>
+                  <span>{current ? "Continue" : "Resume"}</span>
                   <ArrowRight size={13} className="transition-transform group-hover:translate-x-1" />
                 </>
               )}

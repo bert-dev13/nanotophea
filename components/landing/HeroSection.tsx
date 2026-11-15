@@ -1,5 +1,5 @@
+import Image from "next/image"
 import { Activity, ArrowRight, Atom, FlaskConical, ShieldCheck } from "lucide-react"
-import { BrandLogo } from "@/components/brand/BrandLogo"
 import { EnterLink } from "@/components/landing/EnterLink"
 
 const EVIDENCE_TAGS = [
@@ -84,12 +84,13 @@ export function HeroSection() {
             <div className="login-pulse-ring absolute -inset-6 rounded-full bg-emerald-500/20 blur-2xl" />
 
             <div className="relative rounded-3xl border border-[var(--lp-badge-border)] bg-[var(--lp-surface-card)] p-8 sm:p-12 shadow-2xl backdrop-blur-xl">
-              <img
+              <Image
                 src="/nano-logo.png"
                 alt="HEPATOTEA — Natural Products Research Platform"
-                width={420}
-                height={420}
-                decoding="async"
+                width={256}
+                height={256}
+                priority
+                sizes="(min-width: 640px) 256px, 192px"
                 className="w-48 sm:w-64 h-auto drop-shadow-[0_10px_25px_rgba(0,0,0,0.15)]"
               />
             </div>

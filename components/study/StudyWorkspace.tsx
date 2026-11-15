@@ -125,6 +125,18 @@ export function StudyWorkspace({ studyId, slug }: { studyId: string; slug: strin
 
   const onContinue = async () => {
     if (!upcoming) return
+    // Fast path: current readiness already unlocks the next step — navigate immediately.
+    // Avoid awaiting a full readiness reload on Skip / Continue from Research Setup.
+    if (
+      readiness &&
+      continueRequirements(step.id, readiness).length === 0 &&
+      canEnterStep(upcoming.id, readiness)
+    ) {
+      writeWorkflowProgress(studyId, upcoming.index)
+      router.push(studyPath(studyId, upcoming.id), { scroll: false })
+      void refresh()
+      return
+    }
     setChecking(true)
     const fresh = await refresh()
     setChecking(false)
@@ -157,9 +169,9 @@ export function StudyWorkspace({ studyId, slug }: { studyId: string; slug: strin
     )
   }
 
-  // LOADING_STUDY
-  if (studyLoading) {
-    return <p className="py-10 text-sm text-[var(--muted-foreground)]">Opening study…</p>
+  // LOADING_STUDY — only block when the catalog itself is still loading
+  if (studyLoading && !known) {
+    return <p className="py-10 text-sm text-[var(--muted-foreground)]">Loading studies…</p>
   }
 
   // NOT_FOUND / UNAVAILABLE

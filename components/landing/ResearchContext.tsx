@@ -39,10 +39,11 @@ export function ResearchContext() {
             />
             <figure className="lp-context-figure rounded-xl overflow-hidden min-h-[22rem] sm:min-h-[28rem] relative">
               <Image
-                src="/figure.png"
+                src="/figure.webp"
                 alt="Phyllanthus niruri beside laboratory glassware, a molecular structure, and a HepG2 cell model"
                 fill
                 sizes="(min-width: 900px) 42vw, 100vw"
+                loading="lazy"
                 className="object-cover object-[72%_center] transition-transform duration-500 hover:scale-105"
               />
             </figure>

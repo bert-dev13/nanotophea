@@ -133,9 +133,9 @@ export interface StudyReadiness {
   labDpph: number
   labLdh: number
 
-  /** Laboratory sections included in this study. */
+  /** Total prediction-linked laboratory endpoints shown in Stage 05 (usually 6). */
   labRequired: number
-  /** Included sections that have a recorded experimental dataset. */
+  /** Endpoints with a saved experimental dataset (excludes pending and not-tested). */
   labRecorded: number
   statistics: number
   comparisons: number
@@ -156,6 +156,8 @@ export interface StudyReadiness {
   /** Interpretations with overall text, relationship, limitations, and conclusion. */
   interpretationReady: number
   interpretationFinal: number
+  /** True after the researcher confirms Stage 06 via Complete Analysis (study.analysisFinalizedAt). */
+  analysisFinalized: boolean
   /** Laboratory results or coverage changed after Step 06 was finalized. */
   laboratoryChangedAfterAnalysis: boolean
 }
@@ -196,6 +198,7 @@ export function emptyReadiness(patch: Partial<StudyReadiness> = {}): StudyReadin
     comparisonsLdh: 0,
     interpretationReady: 0,
     interpretationFinal: 0,
+    analysisFinalized: false,
     laboratoryChangedAfterAnalysis: false,
     ...patch,
   }
@@ -276,9 +279,7 @@ export function continueRequirements(stepId: StepId, readiness: StudyReadiness):
     if (readiness.proteins < 1) {
       missing.push("Select at least one target protein before continuing to In-Silico Screening.")
     }
-    if (readiness.cellLines < 1) {
-      missing.push("Select at least one cell line before continuing to In-Silico Screening.")
-    }
+    // Cell lines and nanoparticle formulation are optional for In-Silico Screening.
     return missing
   }
 
@@ -340,6 +341,11 @@ export function resolvedDockingPairs(readiness: StudyReadiness): number {
  * Predictions, laboratory entry, and analysis stay reachable without invented results.
  */
 export function continueAdvisory(stepId: StepId, readiness: StudyReadiness): string | null {
+  if (stepId === "setup") {
+    if (readiness.compounds > 0 && readiness.proteins > 0 && readiness.cellLines < 1) {
+      return "Cell lines are optional for In-Silico Screening. You can add them later for Biological Predictions and Laboratory Validation."
+    }
+  }
   if (stepId === "insilico") {
     if (readiness.compounds > readiness.screenedCompounds && readiness.screenedCompounds >= 1) {
       const excluded = readiness.compounds - readiness.screenedCompounds
@@ -356,13 +362,22 @@ export function continueAdvisory(stepId: StepId, readiness: StudyReadiness): str
       return `Docking is incomplete: ${resolved} of ${expected} pairs resolved (${completed} completed · ${skipped} skipped · ${open} still open). You may continue to Biological Predictions. Missing affinities stay unavailable and are not treated as experimental evidence.`
     }
   }
+  if (stepId === "laboratory") {
+    const recorded = readiness.labRecorded
+    const total = readiness.labRequired > 0 ? readiness.labRequired : 6
+    if (recorded > 0 && recorded < total) {
+      const pending = total - recorded
+      return `${recorded} of ${total} laboratory endpoints recorded. ${pending} still pending — they are not treated as experimental evidence. You may continue to Analysis & Interpretation.`
+    }
+  }
   return null
 }
 
 export function stepRequirementsMet(stepId: StepId, readiness: StudyReadiness): boolean {
   switch (stepId) {
     case "setup":
-      return readiness.compounds > 0 && readiness.proteins > 0 && readiness.cellLines > 0
+      // Phytochemicals + target proteins unlock In-Silico. Cell lines / nanoparticles stay optional.
+      return readiness.compounds > 0 && readiness.proteins > 0
     case "insilico":
       return readiness.compounds > 0 && readiness.screenedCompounds >= 1 && readiness.proteins > 0
     case "docking":
@@ -370,12 +385,16 @@ export function stepRequirementsMet(stepId: StepId, readiness: StudyReadiness): 
     case "predictions":
       return readiness.predictionRequired > 0 && readiness.predictionRecorded >= readiness.predictionRequired
     case "laboratory":
-      if (readiness.labRequired === 0) {
-        return readiness.labRecorded === 0 && readiness.labDpph === 0 && readiness.labLdh === 0
-      }
-      return readiness.labRecorded >= readiness.labRequired
+      // One saved experimental result is enough for workflow progression.
+      // Unrecorded endpoints stay pending and do not block Stage 06.
+      return (
+        readiness.labRecorded > 0 ||
+        readiness.labDpph > 0 ||
+        readiness.labLdh > 0
+      )
     case "analysis":
-      return readiness.interpretationFinal > 0
+      // AI draft interpretation alone must not complete Stage 06 — researcher must finalize.
+      return readiness.analysisFinalized && readiness.interpretationFinal > 0
     default:
       return false
   }
@@ -403,8 +422,17 @@ export function analysisStageStatus(
     if (pairable) return "ready"
     return "not_started"
   }
-  if (readiness.interpretationFinal > 0 && readiness.staleInterpretations === 0) return "completed"
-  if (readiness.interpretations > 0 || readiness.staleInterpretations > 0) return "in_progress"
+  if (readiness.analysisFinalized && readiness.interpretationFinal > 0 && readiness.staleInterpretations === 0) {
+    return "completed"
+  }
+  if (
+    readiness.interpretations > 0 ||
+    readiness.interpretationReady > 0 ||
+    readiness.interpretationFinal > 0 ||
+    readiness.staleInterpretations > 0
+  ) {
+    return "in_progress"
+  }
   if (readiness.statistics > 0 || readiness.comparisons > 0) return "ready"
   return "not_started"
 }
@@ -454,10 +482,22 @@ export function stepRecordStatus(
 ): StepRecordStatus {
   if (!readiness) return "unknown"
   if (stepId === "analysis") {
-    if (readiness.interpretationFinal > 0 && readiness.laboratoryChangedAfterAnalysis) return "review"
+    if (readiness.analysisFinalized && readiness.laboratoryChangedAfterAnalysis) return "review"
     if (analysisNeedsReview(readiness)) {
-      if (readiness.interpretationFinal > 0 && readiness.staleInterpretations === 0) return "complete"
+      if (readiness.analysisFinalized && readiness.interpretationFinal > 0 && readiness.staleInterpretations === 0) {
+        return "complete"
+      }
       return "review"
+    }
+    if (!readiness.analysisFinalized) {
+      if (
+        readiness.interpretationReady > 0 ||
+        readiness.interpretations > 0 ||
+        readiness.interpretationFinal > 0
+      ) {
+        return "in_progress"
+      }
+      return "incomplete"
     }
   }
   if (stepId === "insilico") {
@@ -474,11 +514,9 @@ export function stepRecordStatus(
     if (resolvedDockingPairs(readiness) > 0) return "in_progress"
     return "incomplete"
   }
-  if (stepId === "laboratory" && !stepRequirementsMet("laboratory", readiness)) {
-    const started =
-      readiness.labRecorded > 0 ||
-      readiness.labDpph + readiness.labLdh > 0
-    if (started) return "in_progress"
+  if (stepId === "laboratory") {
+    if (stepRequirementsMet("laboratory", readiness)) return "complete"
+    return "incomplete"
   }
   return stepRequirementsMet(stepId, readiness) ? "complete" : "incomplete"
 }

@@ -6,6 +6,7 @@
  */
 
 import { useEffect, useState } from "react"
+import { MolecularViewerLoading } from "@/components/study/MolecularViewerLoading"
 import { loadPubChemImageUrl, peekPubChemImageUrl } from "@/lib/scientific/pubchemClientCache"
 
 function PubChemImage({ cid, height, name }: { cid: number; height: number; name: string }) {
@@ -13,11 +14,12 @@ function PubChemImage({ cid, height, name }: { cid: number; height: number; name
   const [status, setStatus] = useState<"loading" | "ready" | "error">(() =>
     peekPubChemImageUrl(cid) ? "ready" : "loading",
   )
+  const [retryKey, setRetryKey] = useState(0)
 
   useEffect(() => {
     let cancelled = false
     const cached = peekPubChemImageUrl(cid)
-    if (cached) {
+    if (cached && retryKey === 0) {
       setSrc(cached)
       setStatus("ready")
       return
@@ -39,25 +41,25 @@ function PubChemImage({ cid, height, name }: { cid: number; height: number; name
     return () => {
       cancelled = true
     }
-  }, [cid])
+  }, [cid, retryKey])
 
   return (
     <div
       className="w-full h-full flex items-center justify-center relative"
-      style={{ background: "#f0faf7" }}
+      style={{ background: "#f0faf7", minHeight: Math.min(height, 120) }}
     >
       {status === "loading" && (
-        <div className="absolute inset-0 flex items-center justify-center">
-          <div
-            className="w-6 h-6 rounded-full border-2 border-t-transparent animate-spin"
-            style={{ borderColor: "#dde5ef", borderTopColor: "#00a882" }}
-          />
-        </div>
+        <MolecularViewerLoading phase="loading" kind="2d" fill compact message="Loading 2D structure…" />
       )}
       {status === "error" ? (
-        <p className="text-xs px-3 text-center" style={{ color: "#64748b" }}>
-          2D structure unavailable for {name}.
-        </p>
+        <MolecularViewerLoading
+          phase="error"
+          kind="2d"
+          fill
+          compact
+          message={`2D structure unavailable for ${name}.`}
+          onRetry={() => setRetryKey((n) => n + 1)}
+        />
       ) : src ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img
@@ -66,6 +68,7 @@ function PubChemImage({ cid, height, name }: { cid: number; height: number; name
           width={height}
           height={height}
           style={{ maxHeight: height - 8, maxWidth: "90%", objectFit: "contain", display: "block" }}
+          onLoad={() => setStatus("ready")}
         />
       ) : null}
     </div>
@@ -92,6 +95,7 @@ export function CompoundStructure2D({
         borderRadius: 8,
         border: "1px solid #e2e8f0",
         background: "#f0faf7",
+        position: "relative",
       }}
     >
       <PubChemImage cid={cid} height={height} name={name} />

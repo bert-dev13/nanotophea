@@ -1,5 +1,6 @@
 "use client"
 
+import Image from "next/image"
 import Link from "next/link"
 
 export const NANO_LOGO_SRC = "/nano-logo.png"
@@ -15,7 +16,8 @@ const SIZE: Record<BrandLogoSize, { w: number; h: number; className: string }> =
 }
 
 /**
- * Official HEPATOTEA mark from /public/nano-logo.png.
+ * Official HEPATOTEA mark.
+ * Small marks use a plain <img> so Next never requests a 3840w derivative for a 36–72px icon.
  */
 export function BrandLogo({
   size = "md",
@@ -27,16 +29,33 @@ export function BrandLogo({
   className?: string
 }) {
   const s = SIZE[size]
+  const useOptimizer = size === "hero"
+
   return (
-    <span className={`inline-flex shrink-0 items-center justify-center ${s.className} ${className}`}>
-      <img
-        src={NANO_LOGO_SRC}
-        alt={NANO_LOGO_ALT}
-        width={s.w}
-        height={s.h}
-        decoding={priority ? "sync" : "async"}
-        className="h-full w-full object-contain"
-      />
+    <span className={`relative inline-flex shrink-0 items-center justify-center ${s.className} ${className}`}>
+      {useOptimizer ? (
+        <Image
+          src={NANO_LOGO_SRC}
+          alt={NANO_LOGO_ALT}
+          width={s.w}
+          height={s.h}
+          priority={priority}
+          sizes={`${s.w}px`}
+          className="h-full w-full object-contain"
+        />
+      ) : (
+        // eslint-disable-next-line @next/next/no-img-element -- intentional: tiny logos skip the image optimizer
+        <img
+          src={NANO_LOGO_SRC}
+          alt={NANO_LOGO_ALT}
+          width={s.w}
+          height={s.h}
+          decoding={priority ? "sync" : "async"}
+          fetchPriority={priority ? "high" : "low"}
+          className="h-full w-full object-contain"
+          style={{ maxWidth: s.w, maxHeight: s.h }}
+        />
+      )}
     </span>
   )
 }

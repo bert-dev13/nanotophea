@@ -1,12 +1,14 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
+import { useRouter } from "next/navigation"
 import { useIntegratedInterpretation } from "@/components/analysis/AiInterpretationWorkspace"
 import { isSyntheticDemo, Stage6Report } from "@/components/analysis/Stage6Report"
 import { useAuth } from "@/components/providers/AuthProvider"
 import { useStudy } from "@/components/providers/StudyProvider"
 import { useWorkflowStatus } from "@/components/study/WorkflowStatus"
 import { EvidenceBadge } from "@/components/ui/EvidenceBadge"
+import type { StructuredInterpretation } from "@/lib/ai/interpretation-schema"
 import { computeComparison, type ComparisonComputation } from "@/lib/comparison/runComparison"
 import type { DockingRun, Interpretation, LabDataset, PredictionRun } from "@/lib/domain/models"
 import { sanitizedPredictionLines } from "@/lib/predictions/displaySanitization"
@@ -530,6 +532,7 @@ export function AnalysisInterpretation({
 }: AnalysisInterpretationProps) {
   const handleBack = onBackAction ?? (() => {})
   const handleCompleted = onCompletedAction ?? (() => {})
+  const router = useRouter()
   const { user } = useAuth()
   const { activeStudy, updateActiveStudy } = useStudy()
   const { refresh } = useWorkflowStatus()
@@ -548,6 +551,8 @@ export function AnalysisInterpretation({
   const [labEvidenceAt, setLabEvidenceAt] = useState("")
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [evidenceReady, setEvidenceReady] = useState(false)
+  const [storedAi, setStoredAi] = useState<{ id: string; interpretation: StructuredInterpretation } | null>(null)
   const hydrated = useRef(false)
 
   const studyId = activeStudy?.id ?? null
@@ -558,13 +563,53 @@ export function AnalysisInterpretation({
     const study = activeStudy
     let cancel = false
     setLoading(true)
+    setEvidenceReady(false)
     setLoadError(null)
+    hydrated.current = false
+
     void (async () => {
       try {
-        const [datasets, predictionRows, interpretations, dockingRuns, compounds, proteins, cellLines, references, admetRuns] = await Promise.all([
+        // Phase 1 — open Stage 06 immediately with any saved AI interpretation.
+        const earlyInterpretations = await listInterpretations(study.id).catch(() => [])
+        if (cancel) return
+        const aiSaved = earlyInterpretations.find((row) => row.id === "ai-interpretation" && row.generatedBy === "ai")
+          ?? latestByUpdate(earlyInterpretations.filter((row) => row.generatedBy === "ai"))
+        if (aiSaved) {
+          setInterpretation(aiSaved)
+          setStoredAi({
+            id: aiSaved.id,
+            interpretation: {
+              overallInterpretation: aiSaved.interpretationText || aiSaved.body || "",
+              computationalVsExperimental: aiSaved.comparisonSummary || "",
+              computationalFindings: aiSaved.computationalSummary || null,
+              laboratoryFindings: aiSaved.experimentalSummary || null,
+              endpointFindings: {
+                dpph: aiSaved.endpointFindings?.dpph ?? null,
+                mtt: aiSaved.endpointFindings?.mtt ?? null,
+                ldh: aiSaved.endpointFindings?.ldh ?? null,
+                ros: aiSaved.endpointFindings?.ros ?? null,
+                bax: aiSaved.endpointFindings?.bax ?? null,
+                hippoYap: aiSaved.endpointFindings?.hippoYap ?? null,
+              },
+              limitations: aiSaved.limitations || "",
+              conclusion: aiSaved.conclusion || "",
+            },
+          })
+          if (!hydrated.current) {
+            hydrated.current = true
+            setFields({
+              overall: aiSaved.interpretationText ?? "",
+              relationship: aiSaved.comparisonSummary ?? "",
+              limitations: aiSaved.limitations ?? "",
+              conclusion: aiSaved.conclusion ?? "",
+            })
+          }
+        }
+
+        // Phase 2 — load independent evidence in parallel (no pose models / 3D payloads).
+        const [datasets, predictionRows, dockingRuns, compounds, proteins, cellLines, references, admetRuns] = await Promise.all([
           listLabDatasets(study.id),
           listPredictionRuns(study.id),
-          listInterpretations(study.id),
           listDockingRuns(study.id),
           getCachedCompounds(study.id, () => listCompounds(study.id)),
           getCachedProteins(study.id, () => listProteins(study.id)),
@@ -572,19 +617,53 @@ export function AnalysisInterpretation({
           listReferences(study.id),
           listAdmetRuns(study.id),
         ])
-        const predictions = predictionRows
         if (cancel) return
-        const next: AssayReview[] = []
+
+        setPredictions(predictionRows)
+        setLabDatasets(datasets)
+        setCoverageRows(PREDICTION_LAB_ENDPOINTS.map((id) => ({
+          id,
+          label: ENDPOINT_LABEL[id],
+          status: endpointCoverageStatus(id, datasets, study.laboratorySections, study.laboratoryOmissions),
+          simulation: predictionRows.some((run) => (run.endpoint ?? run.module) === id),
+        })))
+        setCharacterization(datasets.filter((row) =>
+          CHARACTERIZATION_ASSAYS.includes(row.assayType as CharacterizationAssay),
+        ))
+        setDocking(dockingRuns.flatMap((run: DockingRun) => {
+          if (!run.modes.length || !Number.isFinite(run.bestBindingAffinityKcalMol)) return []
+          const compound = compounds.find((row) => row.id === run.compoundId)
+          const protein = proteins.find((row) => row.id === run.proteinId)
+          const ligand = run.ligandName || compound?.name
+          const target = protein?.gene || protein?.geneSymbol || protein?.name
+          if (!ligand || !target) return []
+          return [{ id: run.id, compound: ligand, target, affinity: run.bestBindingAffinityKcalMol }]
+        }))
+        setLabEvidenceAt(datasets.map((row) => row.updatedAt).filter(Boolean).sort().at(-1) ?? "")
+        setSetupCounts({
+          compounds: compounds.length,
+          reviewed: screenedCompoundIds(compounds.map((row) => row.id), admetRuns).length,
+          proteins: proteins.length,
+          cellLines: cellLines.length,
+          literature: references.length,
+        })
+        setCompoundNames(compounds.map((row) => row.name).filter(Boolean))
+        // Evidence cards can render now; stats fill in next.
+        setLoading(false)
+
+        // Phase 3 — DPPH/LDH replicates + statistics (does not block the page shell).
         const dpphDataset = latestByUpdate(datasets.filter((row) => row.assayType === "dpph" && !isSyntheticDemo(row)))
         const ldhDataset = latestByUpdate(datasets.filter((row) => row.assayType === "ldh" && !isSyntheticDemo(row)))
         const [dpphReplicates, ldhReplicates] = await Promise.all([
           dpphDataset ? listLabReplicates(study.id, dpphDataset.id).catch(() => []) : Promise.resolve([]),
           ldhDataset ? listLabReplicates(study.id, ldhDataset.id).catch(() => []) : Promise.resolve([]),
         ])
+        if (cancel) return
 
+        const next: AssayReview[] = []
         for (const assay of ["dpph", "ldh"] as const) {
           const dataset = assay === "dpph" ? dpphDataset : ldhDataset
-          const prediction = latestByUpdate(predictions.filter((row) => (row.endpoint ?? row.module) === assay))
+          const prediction = latestByUpdate(predictionRows.filter((row) => (row.endpoint ?? row.module) === assay))
           const replicates = assay === "dpph" ? dpphReplicates : ldhReplicates
           let stats: ExperimentalStatsComputation | null = null
           let comparison: ComparisonComputation | null = null
@@ -620,53 +699,28 @@ export function AnalysisInterpretation({
             error,
           })
         }
-        const chars = datasets.filter((row) =>
-          CHARACTERIZATION_ASSAYS.includes(row.assayType as CharacterizationAssay),
-        )
-        const saved = latestByUpdate(interpretations)
-        if (cancel) return
         setReviews(next)
-        setPredictions(predictions)
-        setLabDatasets(datasets)
-        setDocking(dockingRuns.flatMap((run: DockingRun) => {
-          if (!run.modes.length || !Number.isFinite(run.bestBindingAffinityKcalMol)) return []
-          const compound = compounds.find((row) => row.id === run.compoundId)
-          const protein = proteins.find((row) => row.id === run.proteinId)
-          const ligand = run.ligandName || compound?.name
-          const target = protein?.gene || protein?.geneSymbol || protein?.name
-          if (!ligand || !target) return []
-          return [{ id: run.id, compound: ligand, target, affinity: run.bestBindingAffinityKcalMol }]
-        }))
-        setCoverageRows(PREDICTION_LAB_ENDPOINTS.map((id) => ({
-          id,
-          label: ENDPOINT_LABEL[id],
-          status: endpointCoverageStatus(id, datasets, study.laboratorySections, study.laboratoryOmissions),
-          simulation: predictions.some((run) => (run.endpoint ?? run.module) === id),
-        })))
-        setCharacterization(chars)
-        setInterpretation(saved)
-        setLabEvidenceAt(datasets.map((row) => row.updatedAt).filter(Boolean).sort().at(-1) ?? "")
-        setSetupCounts({
-          compounds: compounds.length,
-          reviewed: screenedCompoundIds(compounds.map((row) => row.id), admetRuns).length,
-          proteins: proteins.length,
-          cellLines: cellLines.length,
-          literature: references.length,
-        })
-        setCompoundNames(compounds.map((row) => row.name).filter(Boolean))
-        if (saved && !hydrated.current) {
-          hydrated.current = true
-          setFields({
-            overall: saved.interpretationText ?? "",
-            relationship: saved.comparisonSummary ?? "",
-            limitations: saved.limitations ?? "",
-            conclusion: saved.conclusion ?? "",
-          })
+        if (!aiSaved) {
+          const saved = latestByUpdate(earlyInterpretations)
+          setInterpretation(saved)
+          if (saved && !hydrated.current) {
+            hydrated.current = true
+            setFields({
+              overall: saved.interpretationText ?? "",
+              relationship: saved.comparisonSummary ?? "",
+              limitations: saved.limitations ?? "",
+              conclusion: saved.conclusion ?? "",
+            })
+          }
         }
+        setEvidenceReady(true)
       } catch (e) {
         if (!cancel) setLoadError(e instanceof Error ? e.message : "Study results could not be loaded.")
       } finally {
-        if (!cancel) setLoading(false)
+        if (!cancel) {
+          setLoading(false)
+          setEvidenceReady(true)
+        }
       }
     })()
     return () => {
@@ -675,7 +729,7 @@ export function AnalysisInterpretation({
     // Reload when study identity or lab coverage metadata changes — not on every activeStudy object replace.
   }, [studyId, labSectionsStamp])
 
-  const completed = stepRecordStatus("analysis", readiness) === "complete"
+  const completed = Boolean(activeStudy?.analysisFinalizedAt) && stepRecordStatus("analysis", readiness) === "complete"
   const written = [fields.overall, fields.relationship, fields.limitations, fields.conclusion].filter((value) => value.trim().length > 0).length
   const fieldsReady = written === 4
 
@@ -684,15 +738,24 @@ export function AnalysisInterpretation({
   )
   const analysisReady = requiredAssays.every((assay) => {
     const review = reviews.find((row) => row.assay === assay)
-    return Boolean(review?.stats && !review.stats.completeness.incomplete && review.stats.canPersist)
+    // Allow completion when the assay has no persistable stats yet (e.g. sparse grid) —
+    // Complete Analysis still records available stats and finalizes the interpretation.
+    if (!review?.dataset) return true
+    if (!review.stats) return true
+    return !review.stats.completeness.incomplete || review.stats.canPersist
   })
   const testedCount = coverageRows.filter((row) => row.status === "recorded").length
-  const canComplete = analysisReady && fieldsReady && !completed && !saving && !loading
+  const canComplete =
+    analysisReady && fieldsReady && !completed && !saving && !loading && evidenceReady
 
   const characterizationReady = characterization.some((dataset) => characterizationLines(dataset).length > 0 || dataset.characterization?.hplc?.markerCompound)
 
   async function complete() {
-    if (!activeStudy || !user || saving || completed || !canComplete) return
+    if (!activeStudy || !user || saving || completed) return
+    if (!fieldsReady) {
+      setSaveError("Wait for the AI interpretation to finish, then try Complete Analysis again.")
+      return
+    }
     setSaving(true)
     setSaveError(null)
     let confirmed = false
@@ -737,12 +800,15 @@ export function AnalysisInterpretation({
         status: "final" as const,
         hypothesisAssessment: "not_assessed" as const,
       }
-      const interpretationId = aiInterpretationId || interpretation?.id
+      const interpretationId = aiInterpretationId || interpretation?.id || "ai-interpretation"
       if (interpretationId) await updateInterpretation(activeStudy.id, interpretationId, actor, payload)
       else await createInterpretation(activeStudy.id, actor, payload)
-      await updateActiveStudy({ analysisFinalizedAt: new Date().toISOString() })
-      const next = await refresh()
-      if (!next || stepRecordStatus("analysis", next) !== "complete") {
+      await updateActiveStudy({
+        analysisFinalizedAt: new Date().toISOString(),
+        status: "analysis",
+      })
+      const next = await refresh({ force: true })
+      if (!next || !next.analysisFinalized || stepRecordStatus("analysis", next) !== "complete") {
         throw new Error("Stage 6 completion was not confirmed")
       }
       confirmed = true
@@ -751,11 +817,14 @@ export function AnalysisInterpretation({
         await updateActiveStudy({ status: "completed" })
       }
       handleCompleted()
+      const title = encodeURIComponent(activeStudy.shortTitle || activeStudy.title || "Investigation")
+      router.push(`/?analysisComplete=1&study=${title}`)
+      return
     } catch (error) {
       if (!confirmed) setSaveError("Unable to complete analysis. Please try again.")
       console.error(error)
     } finally {
-      setSaving(false)
+      if (!confirmed) setSaving(false)
     }
   }
 
@@ -788,7 +857,29 @@ export function AnalysisInterpretation({
     setupCounts.reviewed,
     characterization.length,
   ].join("|")
-  const ai = useIntegratedInterpretation(evidenceKey, acceptInterpretation)
+  const ai = useIntegratedInterpretation(
+    {
+      enabled: evidenceReady,
+      evidenceKey,
+      initial: storedAi?.interpretation ?? null,
+      interpretationId: storedAi?.id ?? null,
+    },
+    acceptInterpretation,
+  )
+
+  // Keep Complete Analysis enabled once the AI narrative is on screen, even if fields lagged.
+  useEffect(() => {
+    if (!ai.interpretation) return
+    if (fields.overall.trim() && fields.relationship.trim() && fields.limitations.trim() && fields.conclusion.trim()) {
+      return
+    }
+    setFields({
+      overall: ai.interpretation.overallInterpretation,
+      relationship: ai.interpretation.computationalVsExperimental,
+      limitations: ai.interpretation.limitations,
+      conclusion: ai.interpretation.conclusion,
+    })
+  }, [ai.interpretation, fields.overall, fields.relationship, fields.limitations, fields.conclusion])
 
   return (
     <Stage6Report

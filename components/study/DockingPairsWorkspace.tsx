@@ -1,14 +1,11 @@
-"use client"
+﻿"use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeft,
   ArrowRight,
-  Atom,
   Check,
   Cpu,
-  ExternalLink,
-  History,
   Play,
   RotateCcw,
   Search,
@@ -16,41 +13,49 @@ import {
 } from "lucide-react"
 import { useAuth } from "@/components/providers/AuthProvider"
 import { AskAiLink } from "@/components/ai/ask-ai-link"
-import dynamic from "next/dynamic"
 import { useStudy } from "@/components/providers/StudyProvider"
-import { EvidenceBadge } from "@/components/ui/EvidenceBadge"
 import { PhytochemicalAnalysisViewToggle } from "@/components/study/PhytochemicalAnalysisViewToggle"
 import { TeaFormulationCombinedPanel } from "@/components/study/TeaFormulationCombinedPanel"
 import { usePhytochemicalAnalysisView } from "@/components/study/usePhytochemicalAnalysisView"
+import { DockingPairDetail } from "@/components/study/DockingPairDetail"
 import { buildCombinedDockingResultRows } from "@/lib/phytochemicals/analysisView"
 import { readStudyUiPrefs, writeStudyUiPrefs } from "@/lib/workflow/studyUiPrefs"
 import {
   canonicalDockingPairDocId,
+  type AdmetRun,
   type Compound,
   type DockingRun,
   type Protein,
   type SkippedDockingPair,
 } from "@/lib/domain/models"
-import { dockingPairStatus, type DockingPairStatus } from "@/lib/docking/pairStatus"
+import {
+  dockingPairActive,
+  dockingPairStatus,
+  dockingStatusLabel,
+  type DockingPairStatus,
+} from "@/lib/docking/pairStatus"
 import {
   dockingProfileReport,
-  dockingSystemLabels,
   dockingUnavailableText,
-  isCompleteDockingProfile,
   profileSpecForProtein,
+  type DockingProfileReport,
 } from "@/lib/docking/profiles"
-
-const DockedPoseViewer = dynamic(
-  () => import("@/components/study/DockedPoseViewer").then((m) => m.DockedPoseViewer),
-  { ssr: false, loading: () => <div className="h-[320px] flex items-center justify-center text-xs text-slate-400">Loading 3D docked pose…</div> }
-)
-
-import { DeferredProteinViewer } from "@/components/study/DeferredMolecularViewer"
 import { listCompounds, listProteins } from "@/lib/repositories/researchDataRepository"
-import { getCachedCompounds, getCachedProteins } from "@/lib/workflow/studyCatalogCache"
+import {
+  getCachedAdmetRuns,
+  getCachedCompounds,
+  getCachedDockingOutcomes,
+  getCachedProteins,
+  invalidateDockingOutcomes,
+  peekCachedCompounds,
+  peekCachedDockingOutcomes,
+  peekCachedProteins,
+} from "@/lib/workflow/studyCatalogCache"
 import { getDockingRun, listAdmetRuns, listDockingOutcomes, reopenDockingPair, skipDockingPair } from "@/lib/repositories/scientificRunRepository"
 import { screenedCompoundIds } from "@/lib/adme/service"
 import { DOCKING_FAILED, DOCKING_SERVICE_UNAVAILABLE, researcherDockingError } from "@/services/docking/types"
+
+type DockingOutcomesPayload = Awaited<ReturnType<typeof listDockingOutcomes>>
 
 export interface DockingPairView {
   id: string
@@ -74,6 +79,9 @@ interface EngineView {
   message: string
   missing: string[]
 }
+
+const ENGINE_CACHE_TTL_MS = 60_000
+let dockingEngineCache: { at: number; engine: EngineView } | null = null
 
 const STATUS_FILTERS = [
   { id: "all", label: "All" },
@@ -115,18 +123,24 @@ export function DockingPairsWorkspace({
   const activeStudyRef = useRef(activeStudy)
   activeStudyRef.current = activeStudy
   const { viewMode, setViewMode } = usePhytochemicalAnalysisView(studyId)
+  const cachedCompounds = studyId ? peekCachedCompounds<Compound[]>(studyId) : null
+  const cachedProteins = studyId ? peekCachedProteins<Protein[]>(studyId) : null
+  const cachedOutcomes = studyId ? peekCachedDockingOutcomes<DockingOutcomesPayload>(studyId) : null
   /** All Research Setup phytochemicals for this study (tea formulation composition). */
-  const [studyCompounds, setStudyCompounds] = useState<Compound[]>([])
+  const [studyCompounds, setStudyCompounds] = useState<Compound[]>(() => cachedCompounds ?? [])
   /** Docking-eligible subset (screened). Used for pair execution only. */
-  const [compounds, setCompounds] = useState<Compound[]>([])
+  const [compounds, setCompounds] = useState<Compound[]>(() => cachedCompounds ?? [])
   const [excludedCompounds, setExcludedCompounds] = useState<Compound[]>([])
-  const [proteins, setProteins] = useState<Protein[]>([])
-  const [runs, setRuns] = useState<DockingRun[]>([])
-  const [runsByPair, setRunsByPair] = useState<Record<string, DockingRun[]>>({})
-  const [skips, setSkips] = useState<SkippedDockingPair[]>([])
+  const [proteins, setProteins] = useState<Protein[]>(() => cachedProteins ?? [])
+  const [runs, setRuns] = useState<DockingRun[]>(() => cachedOutcomes?.completed ?? [])
+  const [runsByPair, setRunsByPair] = useState<Record<string, DockingRun[]>>(() => cachedOutcomes?.runsByPair ?? {})
+  const [skips, setSkips] = useState<SkippedDockingPair[]>(() => cachedOutcomes?.skipped ?? [])
   const [jobs, setJobs] = useState<JobView[]>([])
-  const [engine, setEngine] = useState<EngineView | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [engine, setEngine] = useState<EngineView | null>(() => {
+    if (dockingEngineCache && Date.now() - dockingEngineCache.at < ENGINE_CACHE_TTL_MS) return dockingEngineCache.engine
+    return null
+  })
+  const [loading, setLoading] = useState(() => !(cachedCompounds && cachedProteins))
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const uiPrefs = readStudyUiPrefs(studyId, "docking", { pairId: "", query: "", filter: "all" as StatusFilterId })
@@ -136,34 +150,46 @@ export function DockingPairsWorkspace({
   const [mobilePane, setMobilePane] = useState<"library" | "detail">("library")
   const [showPicked, setShowPicked] = useState(false)
   const [confirmSkipId, setConfirmSkipId] = useState<string | null>(null)
+  const [listLimit, setListLimit] = useState(40)
   const loadGenerationRef = useRef(0)
+  const jobsFingerprintRef = useRef("")
+  const PAIR_PAGE_SIZE = 40
 
   useEffect(() => {
-    writeStudyUiPrefs(studyId, "docking", { pairId, query, filter })
+    const timer = window.setTimeout(() => {
+      writeStudyUiPrefs(studyId, "docking", { pairId, query, filter })
+    }, 200)
+    return () => window.clearTimeout(timer)
   }, [studyId, pairId, query, filter])
 
-  const load = useCallback(async (options?: { soft?: boolean }) => {
-    if (authLoading || studyLoading || !user) return
+  const load = useCallback(async (options?: { soft?: boolean; force?: boolean }) => {
     const study = activeStudyRef.current
-    if (!study) return
+    if (!study || !user) return
     const generation = ++loadGenerationRef.current
     setError(null)
-    if (!options?.soft) setLoading(true)
+    const soft = Boolean(options?.soft)
+    if (!soft) setLoading(true)
     try {
+      const emptyOutcomes: DockingOutcomesPayload = {
+        completed: [],
+        skipped: [],
+        allRuns: [],
+        runsByPair: {},
+        pairs: [],
+      }
       const [compoundRows, proteinRows, outcomes, admetRuns] = await Promise.all([
-        getCachedCompounds(study.id, () => listCompounds(study.id)),
-        getCachedProteins(study.id, () => listProteins(study.id)),
-        listDockingOutcomes(study.id).catch((err) => {
-          console.warn("[Docking] listDockingOutcomes catch:", err)
-          return {
-            completed: [] as DockingRun[],
-            skipped: [] as SkippedDockingPair[],
-            allRuns: [] as DockingRun[],
-            runsByPair: {} as Record<string, DockingRun[]>,
-            pairs: [],
-          }
-        }),
-        listAdmetRuns(study.id).catch(() => [] as any),
+        getCachedCompounds(study.id, () => listCompounds(study.id), { force: options?.force }),
+        getCachedProteins(study.id, () => listProteins(study.id), { force: options?.force }),
+        getCachedDockingOutcomes(
+          study.id,
+          () =>
+            listDockingOutcomes(study.id).catch((err) => {
+              console.warn("[Docking] listDockingOutcomes catch:", err)
+              return emptyOutcomes
+            }),
+          { force: options?.force || !soft },
+        ),
+        getCachedAdmetRuns(study.id, () => listAdmetRuns(study.id), { force: options?.force }).catch(() => [] as AdmetRun[]),
       ])
       if (generation !== loadGenerationRef.current) return
       const readyIds = new Set(screenedCompoundIds(compoundRows.map((c) => c.id), admetRuns))
@@ -183,89 +209,188 @@ export function DockingPairsWorkspace({
     } finally {
       if (generation === loadGenerationRef.current) setLoading(false)
     }
-  }, [authLoading, studyLoading, user, studyId])
+  }, [user, studyId])
 
-  const refreshJobs = useCallback(async () => {
-    if (!studyId || !user) return
+  const refreshJobs = useCallback(async (): Promise<JobView[]> => {
+    if (!studyId || !user) return []
     try {
       const response = await fetch(`/api/scientific/docking/jobs?studyId=${encodeURIComponent(studyId)}`, {
         credentials: "same-origin",
       })
-      if (!response.ok) return
+      if (!response.ok) return []
       const body = (await response.json()) as { jobs?: JobView[] }
-      setJobs(body.jobs ?? [])
+      const next = body.jobs ?? []
+      const fingerprint = next
+        .map((job) => `${job.compoundId}:${job.proteinId}:${job.status}:${job.stage ?? ""}:${job.error ?? ""}`)
+        .sort()
+        .join("|")
+      if (fingerprint !== jobsFingerprintRef.current) {
+        jobsFingerprintRef.current = fingerprint
+        setJobs(next)
+      }
+      return next
     } catch {
-      // non-fatal job polling error
+      return []
     }
   }, [studyId, user])
 
-  const refreshEngine = useCallback(async () => {
+  const refreshEngine = useCallback(async (options?: { force?: boolean }) => {
     if (!user) return
+    if (!options?.force && dockingEngineCache && Date.now() - dockingEngineCache.at < ENGINE_CACHE_TTL_MS) {
+      setEngine(dockingEngineCache.engine)
+      return
+    }
     try {
       const response = await fetch("/api/scientific/docking/engine", {
         credentials: "same-origin",
       })
       if (!response.ok) {
-        setEngine({ available: false, message: DOCKING_SERVICE_UNAVAILABLE, missing: [] })
+        const down = { available: false, message: DOCKING_SERVICE_UNAVAILABLE, missing: [] as string[] }
+        dockingEngineCache = { at: Date.now(), engine: down }
+        setEngine(down)
         return
       }
-      setEngine((await response.json()) as EngineView)
+      const next = (await response.json()) as EngineView
+      dockingEngineCache = { at: Date.now(), engine: next }
+      setEngine(next)
     } catch {
-      setEngine({ available: false, message: DOCKING_SERVICE_UNAVAILABLE, missing: [] })
+      const down = { available: false, message: DOCKING_SERVICE_UNAVAILABLE, missing: [] as string[] }
+      dockingEngineCache = { at: Date.now(), engine: down }
+      setEngine(down)
     }
   }, [user])
 
   useEffect(() => {
-    if (!authLoading && !studyLoading && user && studyId) {
-      void load()
-    }
+    if (authLoading || studyLoading || !user || !studyId) return
+    const soft = Boolean(peekCachedCompounds(studyId) && peekCachedProteins(studyId))
+    void load({ soft })
   }, [load, authLoading, studyLoading, user, studyId])
 
   useEffect(() => {
-    if (user) {
-      void refreshEngine()
-    }
+    if (user) void refreshEngine()
   }, [refreshEngine, user])
 
   useEffect(() => {
-    if (user && studyId) {
-      void refreshJobs()
-    }
+    if (user && studyId) void refreshJobs()
   }, [refreshJobs, user, studyId])
 
   const notifyChanged = useRef(handleChanged)
   notifyChanged.current = handleChanged
   const activeJob = jobs.some((job) => job.status === "waiting" || job.status === "preparing" || job.status === "running")
+  const prevJobStatusesRef = useRef<Record<string, string>>({})
+
+  // Prefer SSE for live job updates; fall back to polling when EventSource is unavailable.
+  useEffect(() => {
+    if (!user || !studyId) return
+    if (typeof EventSource === "undefined") return
+    const source = new EventSource(`/api/scientific/docking/jobs/stream?studyId=${encodeURIComponent(studyId)}`)
+    source.addEventListener("jobs", (event) => {
+      try {
+        const body = JSON.parse((event as MessageEvent).data) as { jobs?: JobView[] }
+        const next = body.jobs ?? []
+        const fingerprint = next
+          .map((job) => `${job.compoundId}:${job.proteinId}:${job.status}:${job.stage ?? ""}:${job.error ?? ""}`)
+          .sort()
+          .join("|")
+        if (fingerprint === jobsFingerprintRef.current) return
+        const prev = prevJobStatusesRef.current
+        const finished = next.filter((job) => {
+          const key = `${job.compoundId}:${job.proteinId}`
+          const before = prev[key]
+          prev[key] = job.status
+          return (
+            (job.status === "completed" || job.status === "failed") &&
+            before != null &&
+            before !== job.status
+          )
+        })
+        jobsFingerprintRef.current = fingerprint
+        setJobs(next)
+        if (finished.length) {
+          invalidateDockingOutcomes(studyId)
+          void load({ soft: true, force: true }).then(() => notifyChanged.current())
+        }
+      } catch {
+        /* ignore malformed SSE */
+      }
+    })
+    source.onerror = () => {
+      /* browser will retry; polling below covers gaps */
+    }
+    return () => source.close()
+  }, [user, studyId, load])
+
   useEffect(() => {
     if (!activeJob) return
-    let ticks = 0
-    // Jobs-only poll frequently; full soft reload less often to cut server/DB load.
     const timer = setInterval(() => {
-      ticks += 1
-      void refreshJobs().then(() => {
-        if (ticks % 2 === 0) {
-          return load({ soft: true }).then(() => notifyChanged.current())
-        }
-        return undefined
+      void refreshJobs().then((nextJobs) => {
+        const prev = prevJobStatusesRef.current
+        const finished = nextJobs.filter((job) => {
+          const key = `${job.compoundId}:${job.proteinId}`
+          const before = prev[key]
+          prev[key] = job.status
+          return (
+            (job.status === "completed" || job.status === "failed") &&
+            before != null &&
+            before !== job.status
+          )
+        })
+        if (!finished.length) return
+        invalidateDockingOutcomes(studyId)
+        void load({ soft: true, force: true }).then(() => notifyChanged.current())
       })
-    }, 4000)
+    }, 8000)
     return () => clearInterval(timer)
-  }, [activeJob, load, refreshJobs])
+  }, [activeJob, load, refreshJobs, studyId])
 
   // Build canonical unique docking pairs
   const pairs = useMemo(
     () => buildPairs(compounds, proteins, runs, skips, runsByPair),
     [compounds, proteins, runs, skips, runsByPair],
   )
-  const completed = pairs.filter((pair) => pairStatus(pair, jobFor(pair, jobs)) === "COMPLETED").length
-  const skipped = pairs.filter((pair) => pairStatus(pair, jobFor(pair, jobs)) === "SKIPPED").length
+
+  const profileByProteinId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof dockingProfileReport>>()
+    for (const protein of proteins) {
+      map.set(protein.id, dockingProfileReport(protein))
+    }
+    return map
+  }, [proteins])
+
+  const jobsByKey = useMemo(() => {
+    const map = new Map<string, JobView>()
+    for (const job of jobs) {
+      map.set(`${job.compoundId}:${job.proteinId}`, job)
+    }
+    return map
+  }, [jobs])
+
+  const jobForPair = useCallback(
+    (pair: DockingPairView) => jobsByKey.get(`${pair.compound.id}:${pair.protein.id}`),
+    [jobsByKey],
+  )
+
+  // Receptor PDBs load on the 3D tab only — keep the pair library free of structure I/O.
+  const completed = pairs.filter((pair) => pairStatus(pair, jobForPair(pair)) === "COMPLETED").length
+  const skipped = pairs.filter((pair) => pairStatus(pair, jobForPair(pair)) === "SKIPPED").length
+  const failed = pairs.filter((pair) => pairStatus(pair, jobForPair(pair)) === "FAILED").length
+  const queued = pairs.filter((pair) => {
+    const status = pairStatus(pair, jobForPair(pair))
+    return status === "QUEUED"
+  }).length
+  const runningCount = pairs.filter((pair) => {
+    const status = pairStatus(pair, jobForPair(pair))
+    return status === "PREPARING" || status === "RUNNING" || status === "PROCESSING"
+  }).length
   const resolved = pairs.filter((pair) => {
-    const status = pairStatus(pair, jobFor(pair, jobs))
+    const status = pairStatus(pair, jobForPair(pair))
     return status === "COMPLETED" || status === "SKIPPED"
   }).length
   const readyPairs = pairs.filter((pair) => dockingProfileReport(pair.protein).ready)
   const setupPairs = pairs.filter((pair) => !dockingProfileReport(pair.protein).ready)
-  const runnable = readyPairs.filter((pair) => canRun(pair, jobs))
+  const runnable = readyPairs.filter((pair) => canRun(pair, jobsByKey))
+  const failedPairs = pairs.filter((pair) => pairStatus(pair, jobForPair(pair)) === "FAILED")
+  const progressPct = pairs.length ? Math.round((resolved / pairs.length) * 100) : 0
   const setupTargets = useMemo(() => {
     const seen = new Map<string, DockingPairView["protein"]>()
     for (const pair of setupPairs) seen.set(pair.protein.id, pair.protein)
@@ -273,17 +398,23 @@ export function DockingPairsWorkspace({
   }, [setupPairs])
   const skipTarget = setupTargets.find((protein) => protein.id === confirmSkipId) ?? null
 
+  useEffect(() => {
+    setListLimit(PAIR_PAGE_SIZE)
+  }, [query, filter, PAIR_PAGE_SIZE])
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase()
     return pairs.filter((pair) => {
-      const line = statusLine(pair, jobFor(pair, jobs))
+      const line = statusLine(pair, jobForPair(pair))
       if (filter === "completed" && line.status !== "COMPLETED") return false
       if (filter === "ready" && (line.status === "COMPLETED" || line.status === "SKIPPED")) return false
       if (filter === "skipped" && line.status !== "SKIPPED") return false
       if (!q) return true
       return `${pair.compound.name} ${pair.protein.name} ${pair.protein.gene ?? ""}`.toLowerCase().includes(q)
     })
-  }, [pairs, filter, query, jobs])
+  }, [pairs, filter, query, jobForPair])
+
+  const visiblePage = useMemo(() => visible.slice(0, listLimit), [visible, listLimit])
 
   const selected = useMemo(() => {
     if (pairId) {
@@ -293,13 +424,10 @@ export function DockingPairsWorkspace({
     return visible[0] ?? pairs[0] ?? null
   }, [pairs, visible, pairId])
 
-  useEffect(() => {
-    if (selected && pairId !== selected.id) {
-      setPairId(selected.id)
-    }
-  }, [pairId, selected])
-
-  async function start(scope: { compoundId: string; proteinId: string } | Array<{ compoundId: string; proteinId: string }>) {
+  async function start(
+    scope: { compoundId: string; proteinId: string } | Array<{ compoundId: string; proteinId: string }>,
+    options?: { force?: boolean },
+  ) {
     if (!activeStudy || !user) return
     const pairsToRun = (Array.isArray(scope) ? scope : [scope]).filter((item) => {
       const protein = proteins.find((row) => row.id === item.proteinId)
@@ -310,18 +438,25 @@ export function DockingPairsWorkspace({
     setError(null)
     try {
       const rejected: string[] = []
-      for (const pair of pairsToRun) {
-        const response = await fetch("/api/scientific/docking/jobs", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          credentials: "same-origin",
-          body: JSON.stringify({ studyId: activeStudy.id, ...pair }),
-        })
+      // Deduplicate pair keys so parallel clicks cannot enqueue twice.
+      const unique = new Map(pairsToRun.map((pair) => [`${pair.compoundId}:${pair.proteinId}`, pair]))
+      const responses = await Promise.all(
+        [...unique.values()].map((pair) =>
+          fetch("/api/scientific/docking/jobs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            body: JSON.stringify({ studyId: activeStudy.id, force: Boolean(options?.force), ...pair }),
+          }),
+        ),
+      )
+      for (const response of responses) {
         const body = (await response.json()) as { error?: string; rejected?: string[] }
         if (!response.ok) rejected.push(researcherDockingError(body.error || DOCKING_FAILED))
         rejected.push(...(body.rejected ?? []).map((item) => researcherDockingError(item)))
       }
       if (rejected[0]) setError(rejected[0])
+      jobsFingerprintRef.current = ""
       await refreshJobs()
       handleChanged()
     } catch (reason) {
@@ -330,6 +465,13 @@ export function DockingPairsWorkspace({
       setBusy(false)
     }
   }
+
+  const selectPair = useCallback((id: string) => {
+    startTransition(() => {
+      setPairId(id)
+      setMobilePane("detail")
+    })
+  }, [])
 
   async function skipForStudy(protein: Protein) {
     if (!activeStudy || !user) return
@@ -350,7 +492,8 @@ export function DockingPairsWorkspace({
         )
       }
       setConfirmSkipId(null)
-      await load()
+      invalidateDockingOutcomes(activeStudy.id)
+      await load({ force: true })
       handleChanged()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "This target could not be skipped.")
@@ -365,7 +508,8 @@ export function DockingPairsWorkspace({
     setError(null)
     try {
       await reopenDockingPair(activeStudy.id, selected.skip.id, { id: user.uid })
-      await load()
+      invalidateDockingOutcomes(activeStudy.id)
+      await load({ force: true })
       handleChanged()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "This docking pair could not be reopened.")
@@ -404,9 +548,11 @@ export function DockingPairsWorkspace({
           </div>
         </div>
         <div className="nano-setup-progress" aria-live="polite">
-          <p className="nano-setup-progress-label">{loading ? "Loading" : `${pairs.length} docking pairs`}</p>
+          <p className="nano-setup-progress-label">
+            {loading && pairs.length === 0 ? "Loading" : `${pairs.length} docking pairs`}
+          </p>
           <p className="nano-setup-progress-value">
-            {loading ? (
+            {loading && pairs.length === 0 ? (
               "Checking"
             ) : skipped > 0 ? (
               <>
@@ -420,9 +566,10 @@ export function DockingPairsWorkspace({
               </>
             )}
           </p>
-          {!loading && skipped > 0 ? (
+          {pairs.length > 0 ? (
             <p className="nano-setup-progress-label">
-              {completed} completed · {skipped} skipped
+              {skipped > 0 ? `${completed} completed · ${skipped} skipped` : `${completed} completed · ${Math.max(0, pairs.length - completed)} pending`}
+              {loading ? " · refreshing…" : activeJob ? " · docking…" : ""}
             </p>
           ) : null}
         </div>
@@ -447,9 +594,98 @@ export function DockingPairsWorkspace({
         </p>
       ) : null}
 
-      {loading ? (
+      {/* A. Docking Overview — counts + queue actions; does not block browsing */}
+      {pairs.length > 0 ? (
+        <section className="phyto-block" style={{ marginTop: "0.85rem" }} aria-label="Docking overview">
+          <h3 style={{ marginBottom: "0.35rem" }}>Docking overview</h3>
+          <p className="phyto-caption" style={{ marginBottom: "0.65rem" }}>
+            AutoDock Vina runs in a background queue. You can browse pairs and results while jobs continue.
+          </p>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(7.5rem, 1fr))",
+              gap: "0.55rem",
+              marginBottom: "0.75rem",
+            }}
+          >
+            {[
+              { label: "Pairs", value: pairs.length },
+              { label: "Completed", value: completed },
+              { label: "Running", value: runningCount },
+              { label: "Queued", value: queued },
+              { label: "Failed", value: failed },
+            ].map((item) => (
+              <div
+                key={item.label}
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: "8px",
+                  padding: "0.55rem 0.7rem",
+                  background: "var(--surface-secondary)",
+                }}
+              >
+                <p style={{ margin: 0, fontSize: "11px", color: "var(--muted-foreground)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                  {item.label}
+                </p>
+                <p style={{ margin: "0.15rem 0 0", fontSize: "1.15rem", fontWeight: 700 }}>{item.value}</p>
+              </div>
+            ))}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", alignItems: "center" }}>
+            <div
+              style={{
+                flex: "1 1 12rem",
+                height: "8px",
+                borderRadius: "999px",
+                background: "rgba(148,163,184,0.25)",
+                overflow: "hidden",
+              }}
+              aria-label={`Docking progress ${progressPct}%`}
+            >
+              <div style={{ width: `${progressPct}%`, height: "100%", background: "#059669" }} />
+            </div>
+            <span style={{ fontSize: "12px", color: "var(--muted-foreground)" }}>
+              {resolved} of {pairs.length} resolved ({progressPct}%)
+            </span>
+            {runnable.length > 0 ? (
+              <button
+                type="button"
+                className="phyto-select"
+                data-on="false"
+                disabled={busy}
+                onClick={() =>
+                  void start(runnable.map((pair) => ({ compoundId: pair.compound.id, proteinId: pair.protein.id })))
+                }
+              >
+                <Play size={13} aria-hidden />
+                Run all ready ({runnable.length})
+              </button>
+            ) : null}
+            {failedPairs.length > 0 ? (
+              <button
+                type="button"
+                className="phyto-select"
+                data-on="false"
+                disabled={busy}
+                onClick={() =>
+                  void start(
+                    failedPairs.map((pair) => ({ compoundId: pair.compound.id, proteinId: pair.protein.id })),
+                    { force: true },
+                  )
+                }
+              >
+                <RotateCcw size={13} aria-hidden />
+                Retry failed ({failedPairs.length})
+              </button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      {loading && pairs.length === 0 ? (
         <p className="nano-studies-empty">Loading docking pairs…</p>
-      ) : pairs.length === 0 ? (
+      ) : !loading && pairs.length === 0 ? (
         <div className="nano-studies-empty">
           <p>This study needs a selected phytochemical and a target protein before docking pairs can be created.</p>
           <button type="button" className="phyto-back" onClick={handleBack}>
@@ -594,132 +830,37 @@ export function DockingPairsWorkspace({
               </div>
 
               <ul className="phyto-rows">
-                {visible.map((pair, index) => {
-                  const line = statusLine(pair, jobFor(pair, jobs))
-                  const current = selected?.id === pair.id
-                  const isDone = line.status === "COMPLETED"
-                  const profile = profileSpecForProtein(pair.protein)
-                  const isPredicted =
-                    pair.protein.name.toUpperCase().includes("LATS1") ||
-                    profile?.structureSource === "PREDICTED_STRUCTURE"
-
-                  return (
-                    <li
-                      key={pair.id}
-                      data-viewing={current ? "true" : "false"}
-                      data-selected={isDone ? "true" : "false"}
-                      data-tone={pair.protein.pathway || "signaling"}
-                    >
-                      <button
-                        type="button"
-                        className="phyto-row"
-                        onClick={() => {
-                          setPairId(pair.id)
-                          setMobilePane("detail")
-                        }}
-                      >
-                        <span className="phyto-row-mark" aria-hidden />
-                        <span className="phyto-row-copy">
-                          <span className="phyto-row-name">
-                            {pair.compound.name} × {pair.protein.name}
-                          </span>
-                          <span className="phyto-row-sub">
-                            <span className="phyto-row-class">
-                              {profile?.actualDockingReceptor ?? profile?.dockingReceptor ?? pair.protein.name}
-                            </span>
-                            <span className="phyto-row-meta">
-                              {isDone && line.affinity != null
-                                ? `${formatNumber(line.affinity)} kcal/mol`
-                                : isPredicted
-                                  ? "AlphaFold DB"
-                                  : pair.protein.pdbId
-                                    ? `PDB ${pair.protein.pdbId}`
-                                    : "AutoDock Vina"}
-                            </span>
-                            <span
-                              className="phyto-row-meta"
-                              style={{ color: isDone ? "#059669" : line.failed ? "#dc2626" : "#64748b", fontWeight: 500 }}
-                            >
-                              {isDone
-                                ? "✓ Completed"
-                                : line.status === "RUNNING"
-                                  ? "Running simulation..."
-                                  : line.status === "SKIPPED"
-                                    ? "Skipped"
-                                    : line.status === "FAILED"
-                                      ? `✕ ${line.text}`
-                                      : "✓ AutoDock Vina ready"}
-                            </span>
-                            {isPredicted ? (
-                              <span
-                                className="phyto-row-meta"
-                                style={{
-                                  fontSize: "11px",
-                                  padding: "1px 6px",
-                                  borderRadius: "4px",
-                                  backgroundColor: "rgba(147, 51, 234, 0.12)",
-                                  color: "#7e22ce",
-                                  fontWeight: 600,
-                                }}
-                              >
-                                Predicted structure
-                              </span>
-                            ) : null}
-                          </span>
-                        </span>
-                      </button>
-                      <label
-                        className="phyto-check"
-                        title={
-                          isDone
-                            ? `${pair.compound.name} × ${pair.protein.name} completed (click to re-dock)`
-                            : line.running
-                              ? "Running simulation…"
-                              : line.failed
-                                ? `${line.text} (click to retry)`
-                                : `Click to select and run docking for ${pair.compound.name} × ${pair.protein.name}`
-                        }
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          setPairId(pair.id)
-                          if (!line.running && !busy && !activeJob) {
-                            if (!dockingProfileReport(pair.protein).ready) {
-                              setError(dockingUnavailableText(pair.protein.name))
-                              return
-                            }
-                            void start({ compoundId: pair.compound.id, proteinId: pair.protein.id })
-                          }
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={isDone}
-                          disabled={line.running || busy || activeJob}
-                          onChange={(event) => {
-                            event.stopPropagation()
-                            setPairId(pair.id)
-                            if (!line.running && !busy && !activeJob) {
-                              if (!dockingProfileReport(pair.protein).ready) {
-                                setError(dockingUnavailableText(pair.protein.name))
-                                return
-                              }
-                              void start({ compoundId: pair.compound.id, proteinId: pair.protein.id })
-                            }
-                          }}
-                          aria-label={
-                            isDone
-                              ? `${pair.compound.name} × ${pair.protein.name} completed: checked (click to re-dock)`
-                              : `Select and run docking for ${pair.compound.name} × ${pair.protein.name}: unchecked`
-                          }
-                        />
-                        <span aria-hidden />
-                      </label>
-                    </li>
-                  )
-                })}
+                {visiblePage.map((pair) => (
+                  <DockingPairRow
+                    key={pair.id}
+                    pair={pair}
+                    job={jobForPair(pair)}
+                    current={selected?.id === pair.id}
+                    report={profileByProteinId.get(pair.protein.id) ?? dockingProfileReport(pair.protein)}
+                    onSelect={selectPair}
+                    onRun={(next, force) => {
+                      void start(
+                        { compoundId: next.compound.id, proteinId: next.protein.id },
+                        { force },
+                      )
+                    }}
+                    onUnavailable={(name) => setError(dockingUnavailableText(name))}
+                  />
+                ))}
               </ul>
 
               {visible.length === 0 ? <p className="phyto-empty">No docking pairs match that filter.</p> : null}
+              {visible.length > visiblePage.length ? (
+                <button
+                  type="button"
+                  className="phyto-select"
+                  data-on="false"
+                  style={{ marginTop: "0.65rem", width: "100%" }}
+                  onClick={() => setListLimit((n) => n + PAIR_PAGE_SIZE)}
+                >
+                  Show more pairs ({visiblePage.length} of {visible.length})
+                </button>
+              ) : null}
 
               {/* Bottom Selected / Progress Bar matching Research Setup */}
               <div className="phyto-picked">
@@ -790,7 +931,7 @@ export function DockingPairsWorkspace({
                   proteins: proteins.map((row) => ({ id: row.id, name: row.name, gene: row.gene })),
                   eligibleCompoundIds: new Set(compounds.map((row) => row.id)),
                   pairs: pairs.map((pair) => {
-                    const status = pairStatus(pair, jobFor(pair, jobs))
+                    const status = pairStatus(pair, jobForPair(pair))
                     const affinityLabel =
                       pair.run?.bestBindingAffinityKcalMol != null && Number.isFinite(pair.run.bestBindingAffinityKcalMol)
                         ? `${formatNumber(pair.run.bestBindingAffinityKcalMol)} kcal/mol`
@@ -826,18 +967,20 @@ export function DockingPairsWorkspace({
                 }}
               />
             ) : selected ? (
-              <PairDetail
-                key={selected.id}
+              <DockingPairDetail
                 pair={selected}
-                job={jobFor(selected, jobs)}
-                busy={busy || activeJob}
+                job={jobForPair(selected)}
+                busy={busy}
                 onBack={() => setMobilePane("library")}
                 onRetry={() => {
                   if (!dockingProfileReport(selected.protein).ready) {
                     setError(dockingUnavailableText(selected.protein.name))
                     return
                   }
-                  void start({ compoundId: selected.compound.id, proteinId: selected.protein.id })
+                  void start(
+                    { compoundId: selected.compound.id, proteinId: selected.protein.id },
+                    { force: true },
+                  )
                 }}
                 onSkip={() => setConfirmSkipId(selected.protein.id)}
                 onReopen={() => void reopenSelected()}
@@ -850,7 +993,12 @@ export function DockingPairsWorkspace({
               <ArrowLeft size={15} aria-hidden />
               In-Silico Screening
             </button>
-            <button type="button" className="phyto-continue" disabled={continueDisabled || loading} onClick={handleContinue}>
+            <button
+              type="button"
+              className="phyto-continue"
+              disabled={continueDisabled || (loading && pairs.length === 0)}
+              onClick={handleContinue}
+            >
               {checking ? "Checking…" : "Continue to Biological Predictions"}
               <ArrowRight size={15} aria-hidden />
             </button>
@@ -897,432 +1045,6 @@ export function DockingPairsWorkspace({
   )
 }
 
-function PairDetail({
-  pair,
-  job,
-  busy,
-  onBack,
-  onRetry,
-  onSkip,
-  onReopen,
-}: {
-  pair: DockingPairView
-  job?: JobView
-  busy: boolean
-  onBack: () => void
-  onRetry: () => void
-  onSkip: () => void
-  onReopen: () => void
-}) {
-  const line = statusLine(pair, job)
-  const profile = profileSpecForProtein(pair.protein)
-  const system =
-    profile && isCompleteDockingProfile(profile)
-      ? dockingSystemLabels({
-          name: pair.protein.name,
-          pathway: pair.protein.pathway,
-          biologicalTarget: pair.protein.biologicalTarget,
-          spec: profile,
-        })
-      : null
-
-  const isLats1 = pair.protein.name.toUpperCase().includes("LATS1") || profile?.id === "LATS1_PROFILE"
-  const isYap1 = pair.protein.name.toUpperCase().includes("YAP1") || profile?.id === "YAP1_PROFILE"
-
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
-  const baseRun = (selectedRunId ? pair.runs.find((r) => r.id === selectedRunId) : null) ?? pair.run
-  const [detailedRun, setDetailedRun] = useState<DockingRun | null>(null)
-
-  useEffect(() => {
-    if (!baseRun?.id || baseRun.poseModel) {
-      setDetailedRun(null)
-      return
-    }
-    let active = true
-    getDockingRun(pair.protein.studyId, baseRun.id).then((full) => {
-      if (active && full) setDetailedRun(full)
-    })
-    return () => {
-      active = false
-    }
-  }, [baseRun?.id, baseRun?.poseModel, pair.protein.studyId])
-
-  const activeRun = detailedRun || baseRun
-
-  const isPredicted = isLats1 || activeRun?.structureSource === "PREDICTED_STRUCTURE" || Boolean(activeRun?.structureId?.startsWith("AF-"))
-  const displayStructureId = isPredicted
-    ? "AF-O95835-F1"
-    : activeRun?.structureId ?? activeRun?.receptorPdbId ?? profile?.pdbId ?? pair.protein.pdbId ?? ""
-
-  return (
-    <article className="phyto-detail">
-      {/* Mobile Back Button */}
-      <button type="button" className="phyto-mobile-back" onClick={onBack}>
-        <ArrowLeft size={14} aria-hidden />
-        Library
-      </button>
-
-      {/* Hero Header */}
-      <header className="phyto-hero">
-        <div>
-          <p className="phyto-kicker" data-tone={pair.protein.pathway || "signaling"}>
-            <Atom size={13} aria-hidden />
-            {profile?.actualDockingReceptor ?? profile?.dockingReceptor ?? pair.protein.name}
-          </p>
-          <h2>
-            {pair.compound.name} × {pair.protein.name}
-          </h2>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
-          {line.status === "COMPLETED" ? <EvidenceBadge type="PREDICTED" /> : null}
-
-          <button
-            type="button"
-            className="phyto-select"
-            data-on={line.status === "COMPLETED" ? "true" : "false"}
-            disabled={busy || line.running}
-            onClick={line.status === "COMPLETED" ? onRetry : line.status === "SKIPPED" ? onReopen : onRetry}
-          >
-            {line.status === "COMPLETED" ? (
-              <>
-                <Check size={14} aria-hidden />
-                Completed
-              </>
-            ) : line.running ? (
-              <>
-                <span className="adme-spin" aria-hidden />
-                Running...
-              </>
-            ) : line.status === "SKIPPED" ? (
-              <>
-                <RotateCcw size={14} aria-hidden />
-                Reopen Pair
-              </>
-            ) : line.failed ? (
-              <>
-                <RotateCcw size={14} aria-hidden />
-                Retry Docking
-              </>
-            ) : (
-              <>
-                <Play size={14} aria-hidden />
-                Run Docking
-              </>
-            )}
-          </button>
-        </div>
-      </header>
-
-      {/* DOCKING FAILURE / RECOVERY NOTICE */}
-      {line.failed ? (
-        <div style={{ marginTop: "0.85rem", padding: "0.75rem 0.9rem", borderRadius: "8px", background: "rgba(239, 68, 68, 0.08)", border: "1px solid rgba(239, 68, 68, 0.25)", color: "#b91c1c", fontSize: "13px" }}>
-          <strong style={{ display: "block", color: "#991b1b", fontSize: "11px", letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: "0.2rem" }}>
-            Docking Execution Notice
-          </strong>
-          {line.text}. Click &ldquo;Retry Docking&rdquo; to rerun AutoDock Vina for this pair.
-        </div>
-      ) : null}
-
-      {/* LATS1 SPECIAL NOTICE */}
-      {isLats1 ? (
-        <div style={{ marginTop: "0.85rem", padding: "0.75rem 0.9rem", borderRadius: "8px", background: "#f5f3ff", border: "1px solid #ddd6fe", color: "#5b21b6", fontSize: "13px" }}>
-          <strong style={{ display: "block", color: "#4c1d95", fontSize: "11px", letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: "0.2rem" }}>
-            Predicted Receptor Structure (AlphaFold DB)
-          </strong>
-          This docking profile uses the predicted structural model of the human LATS1 kinase domain from AlphaFold DB (AF-O95835-F1). It does not use an experimental PDB crystal structure.
-        </div>
-      ) : null}
-
-      {/* YAP1 SPECIAL NOTICE */}
-      {isYap1 ? (
-        <div style={{ marginTop: "0.85rem", padding: "0.75rem 0.9rem", borderRadius: "8px", background: "#f0f9ff", border: "1px solid #bae6fd", color: "#0369a1", fontSize: "13px" }}>
-          <strong style={{ display: "block", color: "#0c4a6e", fontSize: "11px", letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: "0.2rem" }}>
-            TEAD1 Receptor (Hippo–YAP Signaling Interface)
-          </strong>
-          Research target is YAP1 / Hippo–YAP signaling. The actual docking receptor is the TEAD1 YAP-binding domain in PDB 3KYS (palmitate pocket). This measures binding to the YAP–TEAD interface complex, not direct binding to isolated monomeric YAP1.
-        </div>
-      ) : null}
-
-      {/* 3-Column Identity Cards matching Research Setup */}
-      <ul className="phyto-identity">
-        <li>
-          <span>Ligand</span>
-          <strong>{pair.compound.name}</strong>
-        </li>
-        <li>
-          <span>Receptor</span>
-          <strong>{pair.protein.name} ({displayStructureId})</strong>
-        </li>
-        <li>
-          <span>Affinity</span>
-          <strong>{activeRun ? `${formatNumber(activeRun.bestBindingAffinityKcalMol)} kcal/mol` : "Pending"}</strong>
-        </li>
-      </ul>
-
-      {/* Live Simulation Progress (if running) */}
-      {line.running ? (
-        <div className="adme-progress" aria-live="polite" style={{ marginTop: "1rem" }}>
-          <div className="adme-running">
-            <p className="adme-pulse">RUNNING AUTODOCK VINA</p>
-            <strong>{activityLabel(job ?? { compoundId: pair.compound.id, proteinId: pair.protein.id, status: "running", stage: null, error: null })}</strong>
-          </div>
-          <ol className="adme-stages">
-            <li data-state={isStagePassed(job?.stage, "Preparing ligand") ? "done" : job?.stage === "Preparing ligand" ? "active" : "waiting"}>
-              {isStagePassed(job?.stage, "Preparing ligand") ? <Check size={14} aria-hidden /> : job?.stage === "Preparing ligand" ? <span className="adme-spin" aria-hidden /> : <span className="adme-wait" aria-hidden />}
-              <span>Preparing ligand</span>
-            </li>
-            <li data-state={isStagePassed(job?.stage, "Preparing receptor") ? "done" : job?.stage === "Preparing receptor" ? "active" : "waiting"}>
-              {isStagePassed(job?.stage, "Preparing receptor") ? <Check size={14} aria-hidden /> : job?.stage === "Preparing receptor" ? <span className="adme-spin" aria-hidden /> : <span className="adme-wait" aria-hidden />}
-              <span>Preparing receptor</span>
-            </li>
-            <li data-state={isStagePassed(job?.stage, "Generating PDBQT") ? "done" : job?.stage === "Generating PDBQT" ? "active" : "waiting"}>
-              {isStagePassed(job?.stage, "Generating PDBQT") ? <Check size={14} aria-hidden /> : job?.stage === "Generating PDBQT" ? <span className="adme-spin" aria-hidden /> : <span className="adme-wait" aria-hidden />}
-              <span>Generating PDBQT</span>
-            </li>
-            <li data-state={isStagePassed(job?.stage, "Running AutoDock Vina") ? "done" : job?.stage === "Running AutoDock Vina" ? "active" : "waiting"}>
-              {isStagePassed(job?.stage, "Running AutoDock Vina") ? <Check size={14} aria-hidden /> : job?.stage === "Running AutoDock Vina" ? <span className="adme-spin" aria-hidden /> : <span className="adme-wait" aria-hidden />}
-              <span>Running AutoDock Vina</span>
-            </li>
-            <li data-state={job?.stage === "Completed" ? "done" : job?.stage === "Processing results" ? "active" : "waiting"}>
-              {job?.stage === "Completed" ? <Check size={14} aria-hidden /> : job?.stage === "Processing results" ? <span className="adme-spin" aria-hidden /> : <span className="adme-wait" aria-hidden />}
-              <span>Parsing results</span>
-            </li>
-          </ol>
-        </div>
-      ) : null}
-
-      {/* OVERVIEW SECTION: 3D Structure & Docking Facts Split */}
-      <div className="phyto-overview">
-        <section className="phyto-stage">
-          <h3>{activeRun ? "3D docked pose & binding site" : "3D protein receptor structure"}</h3>
-          {activeRun?.poseModel && (displayStructureId || pair.protein.pdbId) ? (
-            <DockedPoseViewer pdbId={displayStructureId.trim()} pose={activeRun.poseModel} searchBox={activeRun.searchBox} />
-          ) : isLats1 ? (
-            <DeferredProteinViewer key="LATS1_AF" pdbId="LATS1_AF" name={pair.protein.name} height={320} quiet />
-          ) : pair.protein.pdbId ? (
-            <DeferredProteinViewer key={pair.protein.pdbId} pdbId={pair.protein.pdbId} name={pair.protein.name} height={320} quiet />
-          ) : (
-            <p className="phyto-missing">This pair has no 3D structure available.</p>
-          )}
-        </section>
-
-        <section>
-          <h3>Docking overview</h3>
-          <dl className="phyto-facts">
-            <Fact label="Ligand" value={pair.compound.name} />
-            <Fact label="PubChem CID" value={pair.compound.pubchemCid != null ? String(pair.compound.pubchemCid) : undefined} />
-            <Fact label="Biological target" value={system?.researchTarget ?? pair.protein.name} />
-            <Fact
-              label="Docking receptor"
-              value={profile?.actualDockingReceptor ?? profile?.dockingReceptor ?? pair.protein.name}
-            />
-            <Fact label="Structure" value={isPredicted ? `AlphaFold DB ${displayStructureId}` : `PDB ${displayStructureId}`} />
-            <Fact label="Binding site" value={profile?.bindingSiteLabel ?? "Curated verified pocket"} />
-            <Fact label="Best affinity" value={activeRun ? `${formatNumber(activeRun.bestBindingAffinityKcalMol)} kcal/mol` : undefined} />
-            <Fact
-              label="Status"
-              value={
-                line.status === "COMPLETED"
-                  ? "Completed"
-                  : line.status === "RUNNING"
-                    ? "Running AutoDock Vina"
-                    : line.status === "SKIPPED"
-                      ? "Skipped"
-                      : line.status === "FAILED"
-                        ? `Failed (${line.text})`
-                        : "Ready to run"
-              }
-            />
-          </dl>
-        </section>
-      </div>
-
-      {/* DOCKING MODES BLOCK */}
-      <section className="phyto-block">
-        <h3>AutoDock Vina docking modes</h3>
-        <p className="phyto-caption">
-          AutoDock Vina simulated binding modes, calculated binding energies, and coordinates.
-        </p>
-
-        {activeRun ? (
-          <>
-            <div className="dock-table-wrap">
-              <table className="dock-table">
-                <thead>
-                  <tr>
-                    <th>Mode</th>
-                    <th>Affinity</th>
-                    <th>RMSD lower</th>
-                    <th>RMSD upper</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {activeRun.modes.map((mode) => (
-                    <tr key={mode.mode} data-best={mode.mode === 1 ? "true" : undefined}>
-                      <td>Mode {mode.mode}</td>
-                      <td>
-                        <strong>{formatNumber(mode.affinityKcalMol)} kcal/mol</strong>
-                      </td>
-                      <td>{mode.rmsdLowerBound == null ? "0.000" : formatNumber(mode.rmsdLowerBound)}</td>
-                      <td>{mode.rmsdUpperBound == null ? "0.000" : formatNumber(mode.rmsdUpperBound)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="phyto-adme" style={{ marginTop: "0.75rem" }}>
-              <span>Best Binding Affinity</span>
-              <strong data-mark="pass">{formatNumber(activeRun.bestBindingAffinityKcalMol)} kcal/mol</strong>
-            </div>
-
-            {activeRun.interactions && activeRun.interactions.length > 0 ? (
-              <div style={{ marginTop: "1rem" }}>
-                <h4 style={{ fontSize: "12.5px", fontWeight: 700, margin: "0 0 0.4rem", color: "#334155" }}>
-                  Key Residue Interactions
-                </h4>
-                <ul className="dock-interactions">
-                  {activeRun.interactions.map((interaction) => (
-                    <li key={`${interaction.residue}-${interaction.interactionType}`}>
-                      <strong>{interaction.residue}</strong>
-                      <span>{interaction.interactionType}</span>
-                      <em>{interaction.distanceAngstrom != null ? `${formatNumber(interaction.distanceAngstrom)} Å` : "—"}</em>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-          </>
-        ) : line.status === "SKIPPED" ? (
-          <p className="dock-note">Docking was skipped for this target in this study. {pair.skip?.reason}</p>
-        ) : line.status === "UNAVAILABLE" ? (
-          <div className="phyto-unavailable">
-            <p>{dockingUnavailableText(pair.protein.name)}</p>
-            <button type="button" className="phyto-retry" disabled={busy} onClick={onSkip}>
-              Skip for this study
-            </button>
-          </div>
-        ) : (
-          <div style={{ marginTop: "0.6rem" }}>
-            <p className="dock-note">
-              Simulation has not run for this pair yet. Click &ldquo;Run Docking&rdquo; to simulate binding modes.
-            </p>
-            <button
-              type="button"
-              className="phyto-select"
-              data-on="true"
-              disabled={busy || line.running}
-              onClick={onRetry}
-              style={{ marginTop: "0.35rem" }}
-            >
-              <Play size={13} aria-hidden />
-              Run Docking
-            </button>
-          </div>
-        )}
-      </section>
-
-      {/* DOCKING CONFIGURATION BLOCK */}
-      <section className="phyto-block">
-        <h3>Docking configuration & Receptor properties</h3>
-        <p className="phyto-caption">Curated AutoDock Vina search box and structure metadata.</p>
-        <dl className="phyto-props">
-          <Prop label="Research target" value={system?.researchTarget ?? activeRun?.researchTarget ?? pair.protein.name} />
-          <Prop
-            label="Actual receptor"
-            value={profile?.actualDockingReceptor ?? activeRun?.actualDockingReceptor ?? profile?.dockingReceptor ?? pair.protein.name}
-          />
-          <Prop label="Structure source" value={isPredicted ? "Predicted structure" : "Experimental structure"} />
-          <Prop label="Model / PDB ID" value={isPredicted ? `AlphaFold DB ${displayStructureId}` : `PDB ${displayStructureId}`} />
-          <Prop label="Reference entity" value={profile?.referenceEntityLabel ?? activeRun?.referenceEntity ?? "—"} />
-          <Prop label="Binding site" value={profile?.bindingSiteLabel ?? activeRun?.bindingSiteSource ?? "Curated verified pocket"} />
-          <Prop label="Method" value="AutoDock Vina" />
-          <Prop label="Vina version" value={activeRun?.vinaVersion ?? "AutoDock Vina 1.2.5"} />
-          <Prop
-            label="Grid center"
-            value={activeRun?.gridCenter ? `(${activeRun.gridCenter.x.toFixed(1)}, ${activeRun.gridCenter.y.toFixed(1)}, ${activeRun.gridCenter.z.toFixed(1)}) Å` : "Pre-configured pocket"}
-          />
-          <Prop
-            label="Grid size"
-            value={activeRun?.gridSize ? `(${activeRun.gridSize.x.toFixed(1)} × ${activeRun.gridSize.y.toFixed(1)} × ${activeRun.gridSize.z.toFixed(1)}) Å` : "20 × 20 × 20 Å"}
-          />
-          <Prop label="Profile ID" value={profile?.id ?? activeRun?.dockingProfileId ?? "Verified profile"} />
-          <Prop
-            label="Completed at"
-            value={
-              activeRun?.completedAt
-                ? new Date(activeRun.completedAt).toLocaleString()
-                : activeRun?.createdAt
-                  ? new Date(activeRun.createdAt).toLocaleString()
-                  : "—"
-            }
-          />
-        </dl>
-      </section>
-
-      {/* SCIENTIFIC SOURCE BLOCK */}
-      <section className="phyto-block">
-        <h3>Scientific source</h3>
-        <div className="phyto-source-card">
-          <p>{isPredicted ? "AlphaFold DB" : "RCSB PDB"}</p>
-          <p>
-            {isPredicted
-              ? `Predicted model record · ${displayStructureId}`
-              : `Experimental crystal structure · PDB ${displayStructureId}`}
-          </p>
-          <a
-            href={
-              isPredicted
-                ? "https://alphafold.ebi.ac.uk/entry/AF-O95835-F1"
-                : `https://www.rcsb.org/structure/${displayStructureId}`
-            }
-            target="_blank"
-            rel="noreferrer"
-          >
-            View source
-            <ExternalLink size={12} aria-hidden />
-          </a>
-        </div>
-      </section>
-    </article>
-  )
-}
-
-function Fact({ label, value }: { label: string; value?: string }) {
-  if (!value) return null
-  return (
-    <div>
-      <dt>{label}</dt>
-      <dd>{value}</dd>
-    </div>
-  )
-}
-
-function Prop({ label, value }: { label: string; value?: string | React.ReactNode }) {
-  return (
-    <div>
-      <dt>{label}</dt>
-      <dd>{value ?? "—"}</dd>
-    </div>
-  )
-}
-
-function isStagePassed(currentStage: string | null | undefined, stageName: string): boolean {
-  if (!currentStage) return false
-  const order = [
-    "Preparing ligand",
-    "Preparing receptor",
-    "Generating PDBQT",
-    "Running AutoDock Vina",
-    "Processing results",
-    "Completed",
-  ]
-  const currentIdx = order.indexOf(currentStage)
-  const stageIdx = order.indexOf(stageName)
-  return currentIdx > stageIdx
-}
-
 function buildPairs(
   compounds: Compound[],
   proteins: Protein[],
@@ -1363,17 +1085,141 @@ function buildPairs(
     )
 }
 
-function jobFor(pair: DockingPairView, jobs: JobView[]): JobView | undefined {
-  return jobs.find((job) => job.compoundId === pair.compound.id && job.proteinId === pair.protein.id)
-}
-
-function canRun(pair: DockingPairView, jobs: JobView[]): boolean {
-  if (pairStatus(pair, jobFor(pair, jobs)) === "SKIPPED") return false
+function canRun(pair: DockingPairView, jobsByKey: Map<string, JobView>): boolean {
+  const job = jobsByKey.get(`${pair.compound.id}:${pair.protein.id}`)
+  if (pairStatus(pair, job) === "SKIPPED") return false
   if (!dockingProfileReport(pair.protein).ready || pair.compound.pubchemCid == null) return false
-  const job = jobFor(pair, jobs)
   if (job?.status === "waiting" || job?.status === "preparing" || job?.status === "running") return false
   return !pair.run
 }
+
+const DockingPairRow = memo(function DockingPairRow({
+  pair,
+  job,
+  current,
+  report,
+  onSelect,
+  onRun,
+  onUnavailable,
+}: {
+  pair: DockingPairView
+  job?: JobView
+  current: boolean
+  report: DockingProfileReport
+  onSelect: (id: string) => void
+  onRun: (pair: DockingPairView, force: boolean) => void
+  onUnavailable: (name: string) => void
+}) {
+  const line = statusLine(pair, job)
+  const isDone = line.status === "COMPLETED"
+  const profile = profileSpecForProtein(pair.protein)
+  const isPredicted =
+    pair.protein.name.toUpperCase().includes("LATS1") || profile?.structureSource === "PREDICTED_STRUCTURE"
+  const stageLabel =
+    job?.status === "waiting"
+      ? "Waiting in queue…"
+      : job?.stage
+        ? job.stage
+        : line.status === "RUNNING" || line.status === "PREPARING" || line.status === "PROCESSING"
+          ? "Running simulation…"
+          : null
+
+  return (
+    <li
+      data-viewing={current ? "true" : "false"}
+      data-selected={isDone ? "true" : "false"}
+      data-tone={pair.protein.pathway || "signaling"}
+    >
+      <button type="button" className="phyto-row" onClick={() => onSelect(pair.id)}>
+        <span className="phyto-row-mark" aria-hidden />
+        <span className="phyto-row-copy">
+          <span className="phyto-row-name">
+            {pair.compound.name} × {pair.protein.name}
+          </span>
+          <span className="phyto-row-sub">
+            <span className="phyto-row-class">
+              {profile?.actualDockingReceptor ?? profile?.dockingReceptor ?? pair.protein.name}
+            </span>
+            <span className="phyto-row-meta">
+              {isDone && line.affinity != null
+                ? `${formatNumber(line.affinity)} kcal/mol`
+                : isPredicted
+                  ? "AlphaFold DB"
+                  : pair.protein.pdbId
+                    ? `PDB ${pair.protein.pdbId}`
+                    : "AutoDock Vina"}
+            </span>
+            <span
+              className="phyto-row-meta"
+              style={{ color: isDone ? "#059669" : line.failed ? "#dc2626" : "#64748b", fontWeight: 500 }}
+            >
+              {isDone
+                ? "✓ Completed"
+                : stageLabel
+                  ? stageLabel
+                  : line.status === "SKIPPED"
+                    ? "Skipped"
+                    : line.status === "FAILED"
+                      ? `✕ ${line.text}`
+                      : `✓ ${dockingStatusLabel(line.status)}`}
+            </span>
+            {isPredicted ? (
+              <span
+                className="phyto-row-meta"
+                style={{
+                  fontSize: "11px",
+                  padding: "1px 6px",
+                  borderRadius: "4px",
+                  backgroundColor: "rgba(147, 51, 234, 0.12)",
+                  color: "#7e22ce",
+                  fontWeight: 600,
+                }}
+              >
+                Predicted structure
+              </span>
+            ) : null}
+          </span>
+        </span>
+      </button>
+      <label
+        className="phyto-check"
+        title={
+          isDone
+            ? `${pair.compound.name} × ${pair.protein.name} completed — use Retry in detail to re-dock`
+            : line.running
+              ? stageLabel ?? "Running simulation…"
+              : line.failed
+                ? `${line.text} (click to retry)`
+                : `Run docking for ${pair.compound.name} × ${pair.protein.name}`
+        }
+        onClick={(event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          onSelect(pair.id)
+          if (isDone || line.running) return
+          if (!report.ready) {
+            onUnavailable(pair.protein.name)
+            return
+          }
+          onRun(pair, line.failed)
+        }}
+      >
+        <input
+          type="checkbox"
+          checked={isDone}
+          readOnly
+          disabled={line.running}
+          aria-label={
+            isDone
+              ? `${pair.compound.name} × ${pair.protein.name} completed`
+              : `Run docking for ${pair.compound.name} × ${pair.protein.name}`
+          }
+        />
+        <span aria-hidden />
+      </label>
+    </li>
+  )
+})
 
 function pairStatus(pair: DockingPairView, job?: JobView): DockingPairStatus {
   return dockingPairStatus({
@@ -1381,6 +1227,7 @@ function pairStatus(pair: DockingPairView, job?: JobView): DockingPairStatus {
     skipped: Boolean(pair.skip) && !pair.run,
     profileReady: dockingProfileReport(pair.protein).ready && pair.compound.pubchemCid != null,
     jobStatus: job?.status ?? null,
+    jobStage: job?.stage ?? null,
   })
 }
 
@@ -1396,15 +1243,13 @@ function statusLine(
   status: DockingPairStatus
 } {
   const status = pairStatus(pair, job)
-  if (status === "PENDING" && job?.status === "waiting") {
-    return { text: "Waiting...", failed: false, running: false, unavailable: false, status }
-  }
-  if (status === "RUNNING" && job) {
+  const active = dockingPairActive(status)
+  if (active && job) {
     return { text: activityLabel(job), failed: false, running: true, unavailable: false, status }
   }
   if (status === "COMPLETED" && pair.run) {
     return {
-      text: "Completed",
+      text: dockingStatusLabel(status),
       affinity: pair.run.bestBindingAffinityKcalMol,
       failed: false,
       running: false,
@@ -1413,7 +1258,7 @@ function statusLine(
     }
   }
   if (status === "SKIPPED") {
-    return { text: "Skipped", failed: false, running: false, unavailable: false, status }
+    return { text: dockingStatusLabel(status), failed: false, running: false, unavailable: false, status }
   }
   if (status === "FAILED") {
     return { text: researcherDockingError(job?.error || DOCKING_FAILED), failed: true, running: false, unavailable: false, status }
@@ -1427,15 +1272,32 @@ function statusLine(
       status,
     }
   }
-  return { text: "Ready", failed: false, running: false, unavailable: false, status }
+  return { text: dockingStatusLabel(status), failed: false, running: false, unavailable: false, status }
 }
 
 function activityLabel(job: JobView): string {
-  if (job.status === "waiting") return "Waiting..."
-  if (job.status === "running" || job.stage === "Running AutoDock Vina" || job.stage === "Processing results")
-    return "Running AutoDock Vina..."
-  if (job.stage === "Preparing ligand") return "Preparing ligand..."
-  return "Preparing receptor..."
+  if (job.status === "waiting") return "Queued — waiting for worker"
+  if (job.stage === "Processing results") return "Processing — saving Vina results"
+  if (
+    job.status === "preparing" ||
+    job.stage === "Preparing ligand" ||
+    job.stage === "Preparing receptor" ||
+    job.stage === "Generating PDBQT"
+  ) {
+    return job.stage ? `Preparing — ${job.stage}` : "Preparing ligand/receptor"
+  }
+  if (job.status === "running" || job.stage === "Running AutoDock Vina") {
+    return "Running AutoDock Vina…"
+  }
+  return dockingStatusLabel(
+    dockingPairStatus({
+      completed: false,
+      skipped: false,
+      profileReady: true,
+      jobStatus: job.status,
+      jobStage: job.stage,
+    }),
+  )
 }
 
 function formatNumber(value: number | null | undefined): string {

@@ -7,6 +7,7 @@ import {
   type FormulationCompoundIdentity,
 } from "@/lib/phytochemicals/analysisView"
 import { DeferredCompoundViewer } from "@/components/study/DeferredMolecularViewer"
+import { MolecularViewerLoading } from "@/components/study/MolecularViewerLoading"
 
 export interface CombinedCompoundResultRow {
   compoundId: string
@@ -153,9 +154,13 @@ export function TeaFormulationCombinedPanel({
         {!inspecting ? (
           <p className="dock-note">Select a compound to inspect its structure.</p>
         ) : inspecting.pubchemCid == null ? (
-          <div className="tea-dash-unavailable">
-            Structure unavailable — no PubChem CID for {inspecting.name}.
-          </div>
+          <MolecularViewerLoading
+            phase="empty"
+            kind="structure"
+            height={220}
+            message="No molecular structure available."
+            detail={`No PubChem CID for ${inspecting.name}.`}
+          />
         ) : (
           <>
             <DeferredCompoundViewer

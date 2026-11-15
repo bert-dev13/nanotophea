@@ -489,6 +489,34 @@ const TARGET_ALIASES: Record<string, string[]> = {
   ccnd1: ["cyclin d1", "ccnd1", "cyclin d1 / cdk", "cdk6", "cdk4"],
 }
 
+/**
+ * Preferred receptor chains for 3D visualization (not a substitute for resolved docking profiles).
+ * Keeps viewers from loading full assemblies such as 4ZIE (BAX+Bim) or 3KYS (TEAD+YAP).
+ */
+export function viewerReceptorChains(spec: DockingProfileSpec | null | undefined): string[] | undefined {
+  if (!spec) return undefined
+  switch (spec.id) {
+    case "BAX_PROFILE":
+      return ["A"]
+    case "YAP1_PROFILE":
+      return ["A"]
+    case "EGFR_PROFILE":
+      return ["A"]
+    case "KEAP1_NRF2_PROFILE":
+      return ["A"]
+    case "CASP3_PROFILE":
+      return ["A", "B"]
+    case "BCL2_PROFILE":
+      return ["A", "B"]
+    case "MMP9_PROFILE":
+      return ["A", "B"]
+    case "MTOR_PROFILE":
+      return ["A"]
+    default:
+      return undefined
+  }
+}
+
 export function profileSpecForProtein(protein: {
   pdbId?: string | null
   uniprotIds?: string[] | null

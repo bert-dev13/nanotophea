@@ -128,50 +128,107 @@ def main() -> None:
         fail("Vina execution failure")
     job = json.loads(job_path.read_text(encoding="utf-8"))
     timeout = int(job.get("timeoutSeconds") or 900)
+    mode = str(job.get("mode") or "dock").strip().lower()
+    timings: dict[str, float] = {}
+
+    # Prep-only modes: build PDBQT once, exit before Vina so Node can cache and reuse.
+    if mode in ("prep_ligand", "prep_receptor", "prep_both"):
+        t0 = __import__("time").perf_counter()
+        ligand_tool = "skipped"
+        receptor_tool = "skipped"
+        if mode in ("prep_ligand", "prep_both"):
+            (work / "stage.txt").write_text("Preparing ligand", encoding="utf-8")
+            if not (work / "ligand.pdbqt").exists():
+                ligand_tool = prepare_ligand(work, timeout)
+            else:
+                ligand_tool = "cached_ligand_pdbqt"
+        if mode in ("prep_receptor", "prep_both"):
+            (work / "stage.txt").write_text("Preparing receptor", encoding="utf-8")
+            if not (work / "receptor.pdbqt").exists():
+                receptor_tool = prepare_receptor(work, timeout)
+            else:
+                receptor_tool = "cached_receptor_pdbqt"
+        timings["prepSeconds"] = round(__import__("time").perf_counter() - t0, 3)
+        (work / "stage.txt").write_text("Generating PDBQT", encoding="utf-8")
+        payload = {
+            "ok": True,
+            "mode": mode,
+            "ligandTool": ligand_tool,
+            "receptorTool": receptor_tool,
+            "timings": timings,
+        }
+        (work / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+        print(json.dumps(payload))
+        return
+
     vina = get_vina_path()
     if not vina:
         fail("Docking engine unavailable")
 
     config = job["configuration"]
-    conf = "\n".join(
-        [
-            "receptor = receptor.pdbqt",
-            "ligand = ligand.pdbqt",
-            f"center_x = {config['centerX']}",
-            f"center_y = {config['centerY']}",
-            f"center_z = {config['centerZ']}",
-            f"size_x = {config['sizeX']}",
-            f"size_y = {config['sizeY']}",
-            f"size_z = {config['sizeZ']}",
-            f"exhaustiveness = {config['exhaustiveness']}",
-            f"num_modes = {config['numModes']}",
-            f"energy_range = {config['energyRange']}",
-            "out = poses.pdbqt",
-            "",
-        ]
-    )
+    # Limit threads per Vina process so concurrent jobs do not oversubscribe every core.
+    cpu = int(job.get("cpu") or 0)
+    conf_lines = [
+        "receptor = receptor.pdbqt",
+        "ligand = ligand.pdbqt",
+        f"center_x = {config['centerX']}",
+        f"center_y = {config['centerY']}",
+        f"center_z = {config['centerZ']}",
+        f"size_x = {config['sizeX']}",
+        f"size_y = {config['sizeY']}",
+        f"size_z = {config['sizeZ']}",
+        f"exhaustiveness = {config['exhaustiveness']}",
+        f"num_modes = {config['numModes']}",
+        f"energy_range = {config['energyRange']}",
+        "out = poses.pdbqt",
+    ]
+    if cpu > 0:
+        conf_lines.append(f"cpu = {cpu}")
+    conf = "\n".join(conf_lines) + "\n"
     (work / "vina.txt").write_text(conf, encoding="utf-8")
-    (work / "stage.txt").write_text("Preparing ligand", encoding="utf-8")
-    ligand_tool = prepare_ligand(work, timeout)
-    (work / "stage.txt").write_text("Preparing receptor", encoding="utf-8")
-    receptor_tool = prepare_receptor(work, timeout)
+    ligand_cached = (work / "ligand.pdbqt").exists()
+    receptor_cached = (work / "receptor.pdbqt").exists()
+    t_prep = __import__("time").perf_counter()
+    if ligand_cached and receptor_cached:
+        (work / "stage.txt").write_text("Generating PDBQT", encoding="utf-8")
+        ligand_tool = "cached_ligand_pdbqt"
+        receptor_tool = "cached_receptor_pdbqt"
+    else:
+        (work / "stage.txt").write_text("Preparing ligand", encoding="utf-8")
+        ligand_tool = prepare_ligand(work, timeout) if not ligand_cached else "cached_ligand_pdbqt"
+        (work / "stage.txt").write_text("Preparing receptor", encoding="utf-8")
+        receptor_tool = prepare_receptor(work, timeout) if not receptor_cached else "cached_receptor_pdbqt"
+        (work / "stage.txt").write_text("Generating PDBQT", encoding="utf-8")
+    timings["prepSeconds"] = round(__import__("time").perf_counter() - t_prep, 3)
     (work / "stage.txt").write_text("Running AutoDock Vina", encoding="utf-8")
+    t_vina = __import__("time").perf_counter()
     try:
         result = run([vina, "--config", "vina.txt"], work, timeout)
     except subprocess.TimeoutExpired:
         fail("timeout")
         return
+    timings["vinaSeconds"] = round(__import__("time").perf_counter() - t_vina, 3)
     log = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
     (work / "vina.log").write_text(log, encoding="utf-8")
     if result.returncode != 0:
         fail("Vina execution failure", detail=log)
     version = run([vina, "--version"], work, 30)
     vina_version = (version.stdout or version.stderr or "").strip().splitlines()
+    torsdof = 0
+    try:
+        for line in (work / "ligand.pdbqt").read_text(encoding="utf-8").splitlines():
+            if line.upper().startswith("TORSDOF"):
+                torsdof = int(line.split()[1])
+                break
+    except Exception:
+        torsdof = 0
     payload = {
         "ok": True,
         "ligandTool": ligand_tool,
         "receptorTool": receptor_tool,
         "vinaVersion": vina_version[0] if vina_version else None,
+        "ligandTorsdof": torsdof,
+        "timings": timings,
     }
     (work / "result.json").write_text(json.dumps(payload), encoding="utf-8")
     print(json.dumps(payload))

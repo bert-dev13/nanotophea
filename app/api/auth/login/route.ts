@@ -81,6 +81,18 @@ export async function POST(request: Request) {
       expires: new Date(expiresAt),
     })
 
+    // Non-HttpOnly hint so the client can skip the marketing flash while session hydrates.
+    response.cookies.set({
+      name: "nanotophea_ui",
+      value: "1",
+      httpOnly: false,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax",
+      path: "/",
+      maxAge: SESSION_MAX_AGE_SECONDS,
+      expires: new Date(expiresAt),
+    })
+
     return response
   } catch (error) {
     console.error("[auth/login]", error instanceof Error ? error.message : error)

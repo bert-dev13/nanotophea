@@ -99,12 +99,16 @@ export function laboratoryProgress(input: {
   stored?: LaboratorySectionSelection
   omissions?: LaboratoryOmissions
   datasets: Array<{ assayType?: string; assay?: string }>
-}): { required: number; recorded: number; tested: number; endpoints: number } {
+}): { required: number; recorded: number; tested: number; resolved: number; endpoints: number } {
   const coverage = experimentalCoverage(input)
   return {
     endpoints: coverage.endpoints,
+    /** Endpoints with a saved experimental dataset (not omissions). */
     tested: coverage.tested,
+    recorded: coverage.tested,
+    /** Recorded + formally marked not tested. */
+    resolved: coverage.resolved,
+    /** Total prediction-linked endpoints shown in Stage 05. */
     required: coverage.endpoints,
-    recorded: coverage.resolved,
   }
 }

@@ -424,7 +424,16 @@ export function Stage6Report({
           <p>Each endpoint keeps its computational result and laboratory record side by side.</p>
         </div>
         <div className="stage6-cards">
-          {PREDICTION_LAB_ENDPOINTS.map((id) => {
+          {loading
+            ? PREDICTION_LAB_ENDPOINTS.map((id) => (
+                <article key={id} className="stage6-card" aria-busy="true">
+                  <header className="stage6-card-head">
+                    <h3>{ENDPOINT_LABEL[id]}</h3>
+                  </header>
+                  <div className="stage6-skeleton" aria-hidden><span /><span /><span /></div>
+                </article>
+              ))
+            : PREDICTION_LAB_ENDPOINTS.map((id) => {
             const record = endpointRecord(datasets, id)
             const dataset = record.experimental ?? record.synthetic
             const kind = record.experimental ? "EXPERIMENTAL" : record.synthetic ? "SYNTHETIC" : "none"
@@ -490,7 +499,11 @@ export function Stage6Report({
               <p>Predicted compound–target interactions</p>
             </div>
           </header>
-          {docking.length === 0 ? <p className="stage6-muted">No completed docking result is stored.</p> : (
+          {loading ? (
+            <div className="stage6-skeleton" aria-hidden><span /><span /><span /></div>
+          ) : docking.length === 0 ? (
+            <p className="stage6-muted">No completed docking result is stored.</p>
+          ) : (
             <ul className="stage6-dock-list">
               {docking.map((row) => (
                 <li key={row.id}>
@@ -577,6 +590,11 @@ export function Stage6Report({
           <button type="button" onClick={onComplete} disabled={saving}>Retry</button>
         </div>
       ) : null}
+      {!completed && aiStatus === "ready" && !canComplete && !saving && !loading ? (
+        <p className="nano-setup-note" role="status">
+          Finish loading study evidence, then click Complete Analysis to finalize Stage 06.
+        </p>
+      ) : null}
       <footer className="phyto-nav">
         <button type="button" className="phyto-back" onClick={onBack}>
           <ArrowLeft size={15} aria-hidden />
@@ -585,7 +603,7 @@ export function Stage6Report({
         <button
           type="button"
           className={`phyto-continue${completed ? " stage6-done" : ""}${saving ? " stage6-busy" : ""}`}
-          disabled={completed || saving || !canComplete}
+          disabled={completed || saving || (!canComplete && !saveError)}
           aria-busy={saving || undefined}
           onClick={onComplete}
         >

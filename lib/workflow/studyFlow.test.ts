@@ -69,8 +69,19 @@ describe("guided continue requirements", () => {
     assert.deepEqual(continueRequirements("setup", emptyReadiness()), [
       "Select at least one phytochemical before continuing to In-Silico Screening.",
       "Select at least one target protein before continuing to In-Silico Screening.",
-      "Select at least one cell line before continuing to In-Silico Screening.",
     ])
+    assert.deepEqual(
+      continueRequirements("setup", emptyReadiness({ compounds: 5, proteins: 2, cellLines: 0 })),
+      [],
+    )
+    assert.deepEqual(
+      continueRequirements("setup", emptyReadiness({ compounds: 5, proteins: 2, cellLines: 1, formulations: 0 })),
+      [],
+    )
+    assert.match(
+      continueAdvisory("setup", emptyReadiness({ compounds: 1, proteins: 1, cellLines: 0 })) ?? "",
+      /Cell lines are optional/i,
+    )
   })
 
   it("requires at least one selected phytochemical to be reviewed before docking", () => {
@@ -137,6 +148,10 @@ describe("guided continue requirements", () => {
       continueRequirements("laboratory", emptyReadiness({ labRequired: 0, labRecorded: 0 })),
       [],
     )
+    assert.match(
+      continueAdvisory("laboratory", emptyReadiness({ labRequired: 6, labRecorded: 1 })) ?? "",
+      /1 of 6 laboratory endpoints recorded/i,
+    )
   })
 })
 
@@ -147,7 +162,7 @@ describe("record-backed step status", () => {
     cellLines: 1,
   })
 
-  it("locks later steps until phytochemicals, proteins, and cell lines are selected", () => {
+  it("locks later steps until phytochemicals and proteins are selected", () => {
     assert.equal(stepAvailability("insilico", emptyReadiness(), false), "locked")
     assert.equal(stepAvailability("docking", emptyReadiness(), false), "locked")
     assert.equal(stepAvailability("setup", emptyReadiness(), true), "current")
@@ -158,12 +173,16 @@ describe("record-backed step status", () => {
     const done = emptyReadiness({
       compounds: 1,
       proteins: 1,
-      cellLines: 1,
+      cellLines: 0,
     })
     assert.equal(stepAvailability("setup", done, false), "completed")
     assert.equal(stepAvailability("insilico", done, false), "available")
     assert.equal(stepAvailability("insilico", done, true), "current")
     assert.equal(stepAvailability("predictions", done, false), "locked")
+    assert.equal(
+      stepAvailability("insilico", emptyReadiness({ compounds: 5, proteins: 2, cellLines: 0, formulations: 0 }), false),
+      "available",
+    )
   })
 
   it("unlocks biological predictions after screening even when docking is incomplete", () => {
@@ -212,8 +231,12 @@ describe("record-backed step status", () => {
     assert.equal(stepRecordStatus("docking", null), "unknown")
   })
 
-  it("completes setup only when a phytochemical, protein, and cell line are selected", () => {
+  it("completes setup when a phytochemical and protein are selected", () => {
     assert.equal(stepRecordStatus("setup", setupRecords), "complete")
+    assert.equal(
+      stepRecordStatus("setup", emptyReadiness({ compounds: 1, proteins: 1, cellLines: 0 })),
+      "complete",
+    )
     assert.equal(stepRecordStatus("setup", emptyReadiness()), "incomplete")
   })
 
@@ -243,10 +266,14 @@ describe("record-backed step status", () => {
       stepRecordStatus("predictions", emptyReadiness({ predictionRequired: 2, predictionRecorded: 2 })),
       "complete",
     )
-    assert.equal(stepRecordStatus("laboratory", emptyReadiness({ labDpph: 1 })), "in_progress")
+    assert.equal(stepRecordStatus("laboratory", emptyReadiness({ labDpph: 1 })), "complete")
+    assert.equal(
+      stepRecordStatus("laboratory", emptyReadiness({ labRequired: 6, labRecorded: 1, labDpph: 1 })),
+      "complete",
+    )
     assert.equal(
       stepRecordStatus("laboratory", emptyReadiness({ labRequired: 6, labRecorded: 2, labDpph: 1, labLdh: 1 })),
-      "in_progress",
+      "complete",
     )
     assert.equal(stepRecordStatus("laboratory", emptyReadiness({ labRequired: 6, labRecorded: 0 })), "incomplete")
     assert.equal(
@@ -255,7 +282,7 @@ describe("record-backed step status", () => {
     )
     assert.equal(
       stepRecordStatus("laboratory", emptyReadiness({ labRequired: 0, labRecorded: 0 })),
-      "complete",
+      "incomplete",
     )
   })
 
@@ -282,18 +309,34 @@ describe("record-backed step status", () => {
     assert.equal(
       stepRecordStatus(
         "analysis",
-        emptyReadiness({ statistics: 1, staleStatistics: 1, interpretationFinal: 1 }),
+        emptyReadiness({
+          statistics: 1,
+          staleStatistics: 1,
+          interpretationFinal: 1,
+          analysisFinalized: true,
+        }),
       ),
       "complete"
     )
     assert.equal(
       stepRecordStatus("analysis", emptyReadiness({ interpretationFinal: 1 })),
+      "in_progress"
+    )
+    assert.equal(
+      stepRecordStatus(
+        "analysis",
+        emptyReadiness({ interpretationFinal: 1, analysisFinalized: true }),
+      ),
       "complete"
     )
     assert.equal(
       stepRecordStatus(
         "analysis",
-        emptyReadiness({ interpretationFinal: 1, laboratoryChangedAfterAnalysis: true }),
+        emptyReadiness({
+          interpretationFinal: 1,
+          analysisFinalized: true,
+          laboratoryChangedAfterAnalysis: true,
+        }),
       ),
       "review",
     )
@@ -335,6 +378,13 @@ describe("record-backed step status", () => {
     )
     assert.equal(
       analysisStageStatus("interpretation", emptyReadiness({ interpretationFinal: 1 })),
+      "in_progress",
+    )
+    assert.equal(
+      analysisStageStatus(
+        "interpretation",
+        emptyReadiness({ interpretationFinal: 1, analysisFinalized: true }),
+      ),
       "completed",
     )
   })

@@ -23,8 +23,8 @@ export const metadata: Metadata = {
     "Research-aligned bioinformatics platform separating computational predictions, laboratory results, and researcher interpretation for HepatoTea.",
   robots: { index: false, follow: false },
   icons: {
-    icon: [{ url: "/nano-logo.png", type: "image/png" }],
-    apple: [{ url: "/nano-logo.png" }],
+    icon: [{ url: "/favicon-64.png", type: "image/png", sizes: "64x64" }],
+    apple: [{ url: "/nano-logo-192.png", sizes: "192x192" }],
   },
 }
 

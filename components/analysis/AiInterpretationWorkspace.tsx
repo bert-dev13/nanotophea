@@ -16,9 +16,23 @@ const LOADING = [
 ]
 
 export function useIntegratedInterpretation(
-  evidenceKey: string,
-  onReady: (value: { id: string; overall: string; relationship: string; limitations: string; conclusion: string }) => void,
+  options: {
+    /** Wait until Stage 06 evidence finished loading before calling the AI API. */
+    enabled: boolean
+    evidenceKey: string
+    /** Previously saved AI interpretation from MySQL — show immediately when present. */
+    initial?: StructuredInterpretation | null
+    interpretationId?: string | null
+  },
+  onReady: (value: {
+    id: string
+    overall: string
+    relationship: string
+    limitations: string
+    conclusion: string
+  }) => void,
 ) {
+  const { enabled, evidenceKey, initial = null, interpretationId = null } = options
   const { user } = useAuth()
   const { activeStudy } = useStudy()
   const assistant = useResearchAssistant()
@@ -27,10 +41,21 @@ export function useIntegratedInterpretation(
   requestRef.current = assistant.requestInterpretation
   readyRef.current = onReady
   const [phase, setPhase] = useState(0)
-  const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading")
+  const [status, setStatus] = useState<"loading" | "ready" | "failed">(initial ? "ready" : "loading")
+  const [interpretation, setInterpretation] = useState<StructuredInterpretation | null>(initial)
   const [attempt, setAttempt] = useState(0)
-  const [interpretation, setInterpretation] = useState<StructuredInterpretation | null>(null)
   const busyRef = useRef(false)
+  const lastKeyRef = useRef<string | null>(null)
+  const forceRef = useRef(false)
+
+  useEffect(() => {
+    if (initial && status !== "loading") {
+      setInterpretation(initial)
+      setStatus("ready")
+    }
+    // Hydrate once when a stored interpretation arrives after progressive load.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initial])
 
   useEffect(() => {
     if (status !== "loading") return
@@ -39,15 +64,42 @@ export function useIntegratedInterpretation(
   }, [status])
 
   useEffect(() => {
-    if (!activeStudy?.id || !user) return
+    if (!enabled || !activeStudy?.id || !user) return
+
+    const force = forceRef.current
+    forceRef.current = false
+
+    // Reuse the stored interpretation when evidence has not changed and the user did not regenerate.
+    if (!force && initial && lastKeyRef.current === evidenceKey) {
+      setInterpretation(initial)
+      setStatus("ready")
+      return
+    }
+    if (!force && initial && lastKeyRef.current == null) {
+      lastKeyRef.current = evidenceKey
+      setInterpretation(initial)
+      setStatus("ready")
+      if (interpretationId) {
+        readyRef.current({
+          id: interpretationId,
+          overall: initial.overallInterpretation,
+          relationship: initial.computationalVsExperimental,
+          limitations: initial.limitations,
+          conclusion: initial.conclusion,
+        })
+      }
+      return
+    }
+
     let cancel = false
     busyRef.current = true
     setStatus("loading")
     setPhase(0)
     void (async () => {
       try {
-        const result = await requestRef.current()
+        const result = await requestRef.current({ force })
         if (cancel) return
+        lastKeyRef.current = evidenceKey
         setInterpretation(result.interpretation)
         setStatus("ready")
         readyRef.current({
@@ -66,7 +118,7 @@ export function useIntegratedInterpretation(
     return () => {
       cancel = true
     }
-  }, [activeStudy?.id, user, evidenceKey, attempt])
+  }, [enabled, activeStudy?.id, user, evidenceKey, attempt, initial, interpretationId])
 
   return {
     status,
@@ -75,6 +127,7 @@ export function useIntegratedInterpretation(
     regenerate: () => {
       if (busyRef.current) return
       busyRef.current = true
+      forceRef.current = true
       setAttempt((current) => current + 1)
     },
   }

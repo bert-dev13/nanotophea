@@ -13,17 +13,29 @@ import { requestAutomaticAdme } from "@/lib/adme/client"
 import { isCompletedScreeningRun, isPrototypeAdmeRun, latestProviderRun, latestScreeningRun, screenedCompoundIds } from "@/lib/adme/service"
 import { ADME_ENGINE_UNAVAILABLE, ADME_NO_CID, ADME_PUBCHEM_UNAVAILABLE } from "@/lib/adme/types"
 import { DeferredCompoundViewer } from "@/components/study/DeferredMolecularViewer"
+import { MolecularViewerLoading } from "@/components/study/MolecularViewerLoading"
 import type { AdmetRun, Compound } from "@/lib/domain/models"
 import { toUserFacingError } from "@/lib/errors/userFacing"
 import { listCompounds } from "@/lib/repositories/researchDataRepository"
-import { getCachedCompounds } from "@/lib/workflow/studyCatalogCache"
+import {
+  getCachedAdmetRuns,
+  getCachedCompounds,
+  invalidateAdmetRuns,
+  peekCachedAdmetRuns,
+  peekCachedCompounds,
+} from "@/lib/workflow/studyCatalogCache"
 import { screenLipinski } from "@/lib/insilico/lipinski"
 import { screeningComponentStatus } from "@/lib/insilico/screeningProgress"
 import { listAdmetRuns, savePrototypeAdmeRun } from "@/lib/repositories/scientificRunRepository"
-import { usePubChemCompounds } from "@/lib/scientific/client"
+import { prefetchPubChemCompounds, usePubChemCompounds } from "@/lib/scientific/client"
 import { getCatalogPubChemFallback } from "@/lib/scientific/pubchem"
 import type { PubChemCompound } from "@/lib/scientific/types"
 import type { AdmePhase } from "@/lib/insilico/admeAssessment"
+
+type EngineMode = "checking" | "table" | "engine" | "down"
+
+const ENGINE_CACHE_TTL_MS = 60_000
+let engineModeCache: { at: number; mode: Exclude<EngineMode, "checking"> } | null = null
 
 const STATUS_FILTERS = [
   { id: "all", label: "All" },
@@ -138,18 +150,23 @@ export function InSilicoWorkspace({
   const studyId = activeStudy?.id ?? null
   const activeStudyRef = useRef(activeStudy)
   activeStudyRef.current = activeStudy
-  const [rows, setRows] = useState<Compound[]>([])
-  const [runs, setRuns] = useState<AdmetRun[]>([])
+  const cachedCompounds = studyId ? peekCachedCompounds<Compound[]>(studyId) : null
+  const cachedRuns = studyId ? peekCachedAdmetRuns<AdmetRun[]>(studyId) : null
+  const [rows, setRows] = useState<Compound[]>(() => cachedCompounds ?? [])
+  const [runs, setRuns] = useState<AdmetRun[]>(() => cachedRuns ?? [])
   const [admeLoadFailed, setAdmeLoadFailed] = useState(false)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(() => !cachedCompounds)
   const [error, setError] = useState<string | null>(null)
-  const [viewId, setViewId] = useState("")
+  const [viewId, setViewId] = useState(() => cachedCompounds?.[0]?.id ?? "")
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<StatusFilterId>("all")
   const [mobilePane, setMobilePane] = useState<"library" | "detail">("library")
   const [showPicked, setShowPicked] = useState(false)
   const [live, setLive] = useState<Record<string, LiveAssessment>>({})
-  const [engineMode, setEngineMode] = useState<EngineMode>("checking")
+  const [engineMode, setEngineMode] = useState<EngineMode>(() => {
+    if (engineModeCache && Date.now() - engineModeCache.at < ENGINE_CACHE_TTL_MS) return engineModeCache.mode
+    return "checking"
+  })
   const engineModeRef = useRef(engineMode)
   engineModeRef.current = engineMode
   const runsRef = useRef(runs)
@@ -168,18 +185,20 @@ export function InSilicoWorkspace({
       setLoading(false)
       return
     }
-    if (!options?.soft) setLoading(true)
+    const soft = Boolean(options?.soft)
+    if (!soft) setLoading(true)
     setError(null)
     try {
       const [compounds, admeRuns] = await Promise.all([
-        getCachedCompounds(study.id, () => listCompounds(study.id), { force: options?.soft ? false : undefined }),
-        listAdmetRuns(study.id).catch(() => []),
+        getCachedCompounds(study.id, () => listCompounds(study.id), { force: soft ? false : undefined }),
+        getCachedAdmetRuns(study.id, () => listAdmetRuns(study.id), { force: soft ? false : undefined }).catch(() => [] as AdmetRun[]),
       ])
       if (generation !== loadGenerationRef.current) return
       setRows(compounds)
       setRuns(admeRuns)
       setAdmeLoadFailed(false)
       setViewId((current) => (compounds.some((row) => row.id === current) ? current : compounds[0]?.id ?? ""))
+      prefetchPubChemCompounds(compounds.map((row) => row.pubchemCid))
     } catch (e) {
       if (generation !== loadGenerationRef.current) return
       setError(toUserFacingError(e, "Could not load the selected phytochemicals"))
@@ -188,9 +207,11 @@ export function InSilicoWorkspace({
     }
   }, [studyId])
 
-  const refreshAdme = async (studyId: string) => {
+  const refreshAdme = async (targetStudyId: string) => {
     try {
-      setRuns(await listAdmetRuns(studyId))
+      invalidateAdmetRuns(targetStudyId)
+      const next = await getCachedAdmetRuns(targetStudyId, () => listAdmetRuns(targetStudyId), { force: true })
+      setRuns(next)
       setAdmeLoadFailed(false)
     } catch {
       setRuns([])
@@ -198,27 +219,35 @@ export function InSilicoWorkspace({
     }
   }
 
-  const refreshEngine = useCallback(async (): Promise<EngineMode> => {
+  const refreshEngine = useCallback(async (options?: { force?: boolean }): Promise<EngineMode> => {
     if (!user) return "checking"
+    if (!options?.force && engineModeCache && Date.now() - engineModeCache.at < ENGINE_CACHE_TTL_MS) {
+      setEngineMode(engineModeCache.mode)
+      return engineModeCache.mode
+    }
     try {
       const response = await fetch("/api/scientific/adme", { credentials: "same-origin" })
       if (!response.ok) {
+        engineModeCache = { at: Date.now(), mode: "down" }
         setEngineMode("down")
         return "down"
       }
       const body = (await response.json()) as { configured?: boolean; available?: boolean }
-      const mode: EngineMode = !body.configured ? "table" : body.available ? "engine" : "down"
+      const mode: Exclude<EngineMode, "checking"> = !body.configured ? "table" : body.available ? "engine" : "down"
+      engineModeCache = { at: Date.now(), mode }
       setEngineMode(mode)
       return mode
     } catch {
+      engineModeCache = { at: Date.now(), mode: "down" }
       setEngineMode("down")
       return "down"
     }
   }, [user])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    const soft = Boolean(studyId && peekCachedCompounds(studyId))
+    void load({ soft })
+  }, [load, studyId])
 
   useEffect(() => {
     void refreshEngine()
@@ -262,14 +291,17 @@ export function InSilicoWorkspace({
     })
 
     const initialStatus = pubchemRef.current.status(cid)
-    if (initialStatus === "idle" || initialStatus === "error") {
+    // Do not wipe a warm cache/inflight prefetch; only kick idle/error CIDs.
+    if (initialStatus === "error") {
       pubchemRef.current.retry(cid)
+    } else if (initialStatus === "idle") {
+      prefetchPubChemCompounds([cid])
     }
 
     const pubchemResult = await waitForPubChem(cid, () => pubchemRef.current.status(cid), stillCurrent)
     if (!stillCurrent() || pubchemResult === "cancelled") return
     if (pubchemResult === "error") {
-      const hasCatalogData = compound.molecularWeight != null || compound.smiles != null
+      const hasCatalogData = Boolean(getCatalogPubChemFallback(cid)) || compound.molecularWeight != null || compound.smiles != null
       if (!hasCatalogData) {
         update({
           running: false,
@@ -281,36 +313,21 @@ export function InSilicoWorkspace({
       }
     }
 
-    stages = markStage(stages, "pubchem", "done", "Molecular properties ready")
+    const record = pubchemRef.current.data(cid) ?? getCatalogPubChemFallback(cid) ?? catalogCompoundAsPubChem(compound, cid)
+    stages = markStage(stages, "pubchem", "done", record ? "Molecular properties ready" : "Using study catalog properties")
     stages = markStage(stages, "lipinski", "active", "Evaluating Lipinski rule of five…")
     update({ stages, lipinskiReady: true })
 
-    await pause(350)
-    if (!stillCurrent()) return
-
-    let record = pubchemRef.current.data(cid) ?? getCatalogPubChemFallback(cid)
-    if (!record && (compound.molecularWeight != null || compound.smiles != null)) {
-      record = {
-        cid: cid ?? 0,
-        formula: compound.formula ?? "",
-        molecularWeight: compound.molecularWeight ?? 0,
-        canonicalSmiles: compound.smiles ?? "",
-        isomericSmiles: compound.isomericSmiles ?? compound.smiles ?? "",
-        xLogP: 2.0,
-        hBondDonors: 3,
-        hBondAcceptors: 5,
-        rotatableBonds: 2,
-        tpsa: 80,
-        source: "PubChem",
-      }
-    }
     const likeness = record ? screenLipinski(record) : undefined
     stages = markStage(stages, "lipinski", "done", likeness?.overallLabel ?? "Lipinski screen complete")
     stages = markStage(stages, "prototype", "active", "Generating ADME assessment…")
     update({ stages, preparingPrototype: true })
 
-    const mode = await refreshEngine()
-    if (!stillCurrent()) return
+    let mode = engineModeRef.current
+    if (mode === "checking") {
+      mode = await refreshEngine()
+      if (!stillCurrent()) return
+    }
 
     if (mode === "engine") {
       try {
@@ -332,6 +349,7 @@ export function InSilicoWorkspace({
             assessment: { descriptors },
             stages,
           })
+          invalidateAdmetRuns(activeStudy.id)
           setRuns((current) => mergeRuns(current, [savedRun]))
           handleChanged()
           return
@@ -342,8 +360,6 @@ export function InSilicoWorkspace({
       }
       if (!stillCurrent()) return
     }
-    await pause(450)
-    if (!stillCurrent()) return
 
     const assessment = await admeAssessmentService.assess({
       compoundId: compound.id,
@@ -393,6 +409,7 @@ export function InSilicoWorkspace({
         descriptors: assessment.descriptors,
       })
       if (!stillCurrent()) return
+      invalidateAdmetRuns(activeStudy.id)
       setRuns((current) => mergeRuns(current, [saved]))
       handleChanged()
     } catch (e) {
@@ -425,13 +442,19 @@ export function InSilicoWorkspace({
     if (runningAll) return
     setRunningAll(true)
     try {
-      for (const c of pendingCompounds) {
-        try {
-          await runAssessment(c)
-        } catch (err) {
-          console.error(`Screening error for ${c.name}:`, err)
+      const queue = [...pendingCompounds]
+      const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const next = queue.shift()
+          if (!next) return
+          try {
+            await runAssessment(next)
+          } catch (err) {
+            console.error(`Screening error for ${next.name}:`, err)
+          }
         }
-      }
+      })
+      await Promise.all(workers)
     } finally {
       setRunningAll(false)
     }
@@ -481,9 +504,11 @@ export function InSilicoWorkspace({
           </div>
         </div>
         <div className="nano-setup-progress" aria-live="polite">
-          <p className="nano-setup-progress-label">{loading ? "Loading" : `${rows.length} phytochemicals`}</p>
+          <p className="nano-setup-progress-label">
+            {loading && rows.length === 0 ? "Loading" : `${rows.length} phytochemicals`}
+          </p>
           <p className="nano-setup-progress-value">
-            {loading ? (
+            {loading && rows.length === 0 ? (
               "Checking"
             ) : (
               <>
@@ -492,9 +517,10 @@ export function InSilicoWorkspace({
               </>
             )}
           </p>
-          {!loading && rows.length > 0 ? (
+          {rows.length > 0 ? (
             <p className="nano-setup-progress-label">
               {completeCount} complete · {Math.max(0, rows.length - completeCount)} pending
+              {loading ? " · refreshing…" : ""}
             </p>
           ) : null}
         </div>
@@ -503,9 +529,9 @@ export function InSilicoWorkspace({
       {error ? <p className="nano-studies-alert" role="alert">{error}</p> : null}
       {checkError ? <p className="nano-studies-alert" role="alert">{checkError}</p> : null}
 
-      {loading ? (
+      {loading && rows.length === 0 ? (
         <p className="nano-studies-empty">Loading selected phytochemicals…</p>
-      ) : rows.length === 0 ? (
+      ) : !loading && rows.length === 0 ? (
         <div className="nano-studies-empty">
           <p>No phytochemicals are selected for this study.</p>
           <button type="button" className="phyto-back" onClick={handleBack}>
@@ -761,7 +787,6 @@ export function InSilicoWorkspace({
             {/* RIGHT DETAIL: Individual compound */}
             {viewing ? (
               <CompoundScreen
-                key={viewing.id}
                 compound={viewing}
                 pubchem={pubchem.data(viewing.pubchemCid)}
                 pubchemStatus={viewing.pubchemCid == null ? "idle" : pubchem.status(viewing.pubchemCid)}
@@ -862,24 +887,22 @@ function CompoundScreen({
   onAdmeRetry: () => void
 }) {
   const loading = pubchemStatus === "loading" || (compound.pubchemCid != null && pubchemStatus === "idle")
-  const likeness = pubchem
+  const pubchemFailed = pubchemStatus === "error"
+  const resolvedPubchem =
+    pubchem ??
+    (compound.pubchemCid != null ? getCatalogPubChemFallback(compound.pubchemCid) : undefined) ??
+    catalogCompoundAsPubChem(compound, compound.pubchemCid ?? 0)
+  const likeness = resolvedPubchem
     ? screenLipinski({
-        molecularWeight: pubchem.molecularWeight,
-        xLogP: pubchem.xLogP,
-        hBondDonors: pubchem.hBondDonors,
-        hBondAcceptors: pubchem.hBondAcceptors,
+        molecularWeight: resolvedPubchem.molecularWeight,
+        xLogP: resolvedPubchem.xLogP,
+        hBondDonors: resolvedPubchem.hBondDonors,
+        hBondAcceptors: resolvedPubchem.hBondAcceptors,
       })
-    : compound.molecularWeight != null
-      ? screenLipinski({
-          molecularWeight: compound.molecularWeight,
-          xLogP: 1.5,
-          hBondDonors: 3,
-          hBondAcceptors: 5,
-        })
-      : undefined
+    : undefined
   const propertiesReady = Boolean(
-    (pubchem &&
-      [pubchem.molecularWeight, pubchem.xLogP, pubchem.hBondDonors, pubchem.hBondAcceptors, pubchem.tpsa, pubchem.rotatableBonds].some(
+    (resolvedPubchem &&
+      [resolvedPubchem.molecularWeight, resolvedPubchem.xLogP, resolvedPubchem.hBondDonors, resolvedPubchem.hBondAcceptors, resolvedPubchem.tpsa, resolvedPubchem.rotatableBonds].some(
         (value) => value != null,
       )) ||
       compound.molecularWeight != null ||
@@ -890,10 +913,10 @@ function CompoundScreen({
       compoundId: compound.id,
       compoundName: compound.name,
       pubchemCid: compound.pubchemCid,
-      smiles: pubchem?.canonicalSmiles || pubchem?.isomericSmiles || compound.smiles,
+      smiles: resolvedPubchem?.canonicalSmiles || resolvedPubchem?.isomericSmiles || compound.smiles,
     })
     : null
-  const lipinskiVisible = Boolean(live?.running) ? Boolean(live?.lipinskiReady) : Boolean(hardcoded) || Boolean(run) || Boolean(live?.lipinskiReady)
+  const lipinskiVisible = Boolean(live?.running) ? Boolean(live?.lipinskiReady) : Boolean(hardcoded) || Boolean(run) || Boolean(live?.lipinskiReady) || Boolean(likeness)
   const lipinskiActive = live?.stages.some((stage) => stage.id === "lipinski" && stage.state === "active") ?? false
   const summary = (run && isCompletedScreeningRun(run))
     ? screeningComponentStatus({
@@ -904,9 +927,9 @@ function CompoundScreen({
         admeProvider: run.provider || PROTOTYPE_ADME_PROVIDER,
       })
     : screeningComponentStatus({
-        pubchem: loading && !propertiesReady ? "pending" : propertiesReady ? "ready" : "missing",
+        pubchem: loading && !propertiesReady ? "pending" : propertiesReady ? "ready" : pubchemFailed ? "missing" : "missing",
         likeness: lipinskiVisible
-          ? likeness && likeness.overall !== "incomplete" ? "ready" : loading ? "pending" : "missing"
+          ? likeness && likeness.overall !== "incomplete" ? "ready" : loading && !pubchemFailed ? "pending" : "missing"
           : lipinskiActive || (loading && !propertiesReady) ? "pending" : "missing",
         likenessLabel: likeness?.overallLabel,
         adme: admeSummaryState(phase),
@@ -968,11 +991,25 @@ function CompoundScreen({
       <ul className="phyto-identity">
         <li>
           <span>Formula & CID</span>
-          <strong>{pubchem?.formula ?? compound.formula ?? "Pending"} {compound.pubchemCid != null ? `(CID ${compound.pubchemCid})` : ""}</strong>
+          <strong>
+            {resolvedPubchem?.formula ?? compound.formula ?? (pubchemFailed ? "Unavailable" : loading ? "Loading…" : "Pending")}
+            {compound.pubchemCid != null ? ` (CID ${compound.pubchemCid})` : ""}
+          </strong>
         </li>
         <li>
           <span>Lipinski Rule</span>
-          <strong>{likeness?.overallLabel ?? (run?.lipinskiOverall ? (run.lipinskiOverall === "pass" ? "Passes Lipinski screening" : "Lipinski screening evaluated") : loading ? "Checking…" : "Pending")}</strong>
+          <strong>
+            {likeness?.overallLabel ??
+              (run?.lipinskiOverall
+                ? run.lipinskiOverall === "pass"
+                  ? "Passes Lipinski screening"
+                  : "Lipinski screening evaluated"
+                : pubchemFailed
+                  ? "Unavailable"
+                  : loading
+                    ? "Checking…"
+                    : "Pending")}
+          </strong>
         </li>
         <li>
           <span>Docking Readiness</span>
@@ -1040,9 +1077,13 @@ function CompoundScreen({
           {compound.pubchemCid != null ? (
             <DeferredCompoundViewer cid={compound.pubchemCid} name={compound.name} height={300} quiet />
           ) : (
-            <div style={{ height: "300px", display: "grid", placeItems: "center", background: "var(--surface-secondary)", borderRadius: "10px", border: "1px dashed var(--border)" }}>
-              <p className="phyto-missing">No 3D structure is available for this compound.</p>
-            </div>
+            <MolecularViewerLoading
+              phase="empty"
+              kind="structure"
+              height={300}
+              message="No molecular structure available."
+              detail="This compound has no PubChem CID for 2D/3D visualization."
+            />
           )}
 
           {likeness ? (
@@ -1065,14 +1106,27 @@ function CompoundScreen({
           <dl className="phyto-facts">
             <Fact label="Compound" value={compound.name} />
             <Fact label="PubChem CID" value={compound.pubchemCid != null ? String(compound.pubchemCid) : undefined} />
-            <Fact label="Formula" value={pubchem?.formula} />
-            <Fact label="Molecular weight" value={propertiesReady && pubchem?.molecularWeight != null ? `${pubchem.molecularWeight} g/mol` : undefined} />
-            <Fact label="XLogP" value={propertiesReady && pubchem?.xLogP != null ? String(pubchem.xLogP) : undefined} />
-            <Fact label="H-Bond Donors" value={propertiesReady && pubchem?.hBondDonors != null ? String(pubchem.hBondDonors) : undefined} />
-            <Fact label="H-Bond Acceptors" value={propertiesReady && pubchem?.hBondAcceptors != null ? String(pubchem.hBondAcceptors) : undefined} />
-            <Fact label="TPSA" value={propertiesReady && pubchem?.tpsa != null ? `${pubchem.tpsa} Å²` : undefined} />
-            <Fact label="Rotatable bonds" value={propertiesReady && pubchem?.rotatableBonds != null ? String(pubchem.rotatableBonds) : undefined} />
-            <Fact label="Screening status" value={isComplete ? "Screened" : "In progress"} />
+            <Fact label="Formula" value={resolvedPubchem?.formula ?? compound.formula} />
+            <Fact
+              label="Molecular weight"
+              value={
+                resolvedPubchem?.molecularWeight != null
+                  ? `${resolvedPubchem.molecularWeight} g/mol`
+                  : compound.molecularWeight != null
+                    ? `${compound.molecularWeight} g/mol`
+                    : pubchemFailed
+                      ? "Unavailable"
+                      : loading
+                        ? "Loading…"
+                        : undefined
+              }
+            />
+            <Fact label="XLogP" value={resolvedPubchem?.xLogP != null ? String(resolvedPubchem.xLogP) : pubchemFailed ? "Unavailable" : loading ? "Loading…" : undefined} />
+            <Fact label="H-Bond Donors" value={resolvedPubchem?.hBondDonors != null ? String(resolvedPubchem.hBondDonors) : pubchemFailed ? "Unavailable" : loading ? "Loading…" : undefined} />
+            <Fact label="H-Bond Acceptors" value={resolvedPubchem?.hBondAcceptors != null ? String(resolvedPubchem.hBondAcceptors) : pubchemFailed ? "Unavailable" : loading ? "Loading…" : undefined} />
+            <Fact label="TPSA" value={resolvedPubchem?.tpsa != null ? `${resolvedPubchem.tpsa} Å²` : pubchemFailed ? "Unavailable" : loading ? "Loading…" : undefined} />
+            <Fact label="Rotatable bonds" value={resolvedPubchem?.rotatableBonds != null ? String(resolvedPubchem.rotatableBonds) : pubchemFailed ? "Unavailable" : loading ? "Loading…" : undefined} />
+            <Fact label="Screening status" value={isComplete ? "Screened" : pubchemFailed ? "PubChem unavailable" : "In progress"} />
           </dl>
         </section>
       </div>
@@ -1103,9 +1157,11 @@ function CompoundScreen({
           <div className="phyto-skel" aria-hidden><i /><i /><i /><i /></div>
         ) : (
           <p className="dock-note">
-            {loading || pubchemStatus === "error"
-              ? "Checking descriptors…"
-              : "Lipinski screening runs from the retrieved PubChem values when you start the assessment."}
+            {pubchemFailed
+              ? "PubChem descriptors unavailable. Retry retrieval or use catalog values when present."
+              : loading
+                ? "Loading descriptors…"
+                : "Lipinski screening runs from the retrieved PubChem values when you start the assessment."}
           </p>
         )}
       </section>
@@ -1235,8 +1291,6 @@ function componentStatus(
   })
 }
 
-type EngineMode = "checking" | "table" | "engine" | "down"
-
 interface LiveAssessment {
   running: boolean
   lipinskiReady: boolean
@@ -1285,13 +1339,26 @@ function pause(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
+/** Build a PubChem-shaped record from study catalog fields only — never invent descriptors. */
+function catalogCompoundAsPubChem(compound: Compound, cid: number): PubChemCompound | undefined {
+  if (compound.molecularWeight == null && !compound.smiles && !compound.formula) return undefined
+  return {
+    cid,
+    formula: compound.formula || undefined,
+    molecularWeight: compound.molecularWeight ?? undefined,
+    canonicalSmiles: compound.smiles || undefined,
+    isomericSmiles: compound.isomericSmiles || compound.smiles || undefined,
+    source: "PubChem",
+  }
+}
+
 async function waitForPubChem(
   cid: number,
   status: () => "idle" | "loading" | "ready" | "error",
   stillCurrent: () => boolean,
 ): Promise<"ready" | "error" | "cancelled"> {
   const started = Date.now()
-  while (stillCurrent() && Date.now() - started < 60_000) {
+  while (stillCurrent() && Date.now() - started < 20_000) {
     const current = status()
     if (current === "ready") return "ready"
     if (current === "error") return "error"

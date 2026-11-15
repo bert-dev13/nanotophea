@@ -5,11 +5,10 @@ import { ArrowLeft, ArrowRight, Check, Microscope, Plus, Search, X } from "lucid
 import { useAuth } from "@/components/providers/AuthProvider"
 import { useStudy } from "@/components/providers/StudyProvider"
 import { CATALOG_CELL_LINES, type CatalogCellLine } from "@/lib/catalog/reusableResearchCatalog"
-import type { CellLineRecord, LabDataset } from "@/lib/domain/models"
+import type { CellLineRecord } from "@/lib/domain/models"
 import { toUserFacingError } from "@/lib/errors/userFacing"
-import { listLabDatasets } from "@/lib/repositories/labRepository"
 import { createCellLine, deleteCellLine, listCellLines } from "@/lib/repositories/researchDataRepository"
-import { getCachedCellLines, invalidateStudyCatalog } from "@/lib/workflow/studyCatalogCache"
+import { getCachedCellLines, invalidateStudyCatalog, peekCachedCellLines } from "@/lib/workflow/studyCatalogCache"
 
 const FILTERS: Array<{ id: "all" | "cancer" | "normal"; label: string }> = [
   { id: "all", label: "All" },
@@ -45,10 +44,17 @@ export function CellLineBrowser({
   const handleContinueNanoparticle = onContinueToNanoparticleAction
   const { user } = useAuth()
   const { activeStudy, updateActiveStudy } = useStudy()
-  const [rows, setRows] = useState<CellLineRecord[]>([])
-  const [datasets, setDatasets] = useState<LabDataset[]>([])
-  const [loading, setLoading] = useState(true)
+  const studyId = activeStudy?.id ?? null
+  const [rows, setRows] = useState<CellLineRecord[]>(() =>
+    studyId ? peekCachedCellLines<CellLineRecord[]>(studyId) ?? [] : [],
+  )
+  const [, setHydrating] = useState(() => !(studyId && peekCachedCellLines(studyId)))
   const [pendingKeys, setPendingKeys] = useState<Set<string>>(new Set())
+  const pendingKeysRef = useRef(pendingKeys)
+  pendingKeysRef.current = pendingKeys
+  const deferredFreshRef = useRef<CellLineRecord[] | null>(null)
+  const rowsRef = useRef(rows)
+  rowsRef.current = rows
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("all")
@@ -61,7 +67,7 @@ export function CellLineBrowser({
     if (changeDebounceTimer.current) clearTimeout(changeDebounceTimer.current)
     changeDebounceTimer.current = setTimeout(() => {
       handleChanged()
-    }, 300)
+    }, 450)
   }, [handleChanged])
 
   useEffect(() => {
@@ -70,32 +76,41 @@ export function CellLineBrowser({
     }
   }, [])
 
-  const studyId = activeStudy?.id ?? null
   const activeStudyRef = useRef(activeStudy)
   activeStudyRef.current = activeStudy
   const [batchBusy, setBatchBusy] = useState(false)
 
+  const applyRowsIfIdle = useCallback((fresh: CellLineRecord[]) => {
+    if (pendingKeysRef.current.size > 0) {
+      deferredFreshRef.current = fresh
+      return
+    }
+    deferredFreshRef.current = null
+    setRows(fresh)
+  }, [])
+
   const load = useCallback(async () => {
     const study = activeStudyRef.current
     if (!study) {
-      setLoading(false)
+      setHydrating(false)
       return
     }
-    setLoading(true)
+    const peeked = peekCachedCellLines<CellLineRecord[]>(study.id)
+    if (peeked) {
+      applyRowsIfIdle(peeked)
+      setHydrating(false)
+    } else {
+      setHydrating(true)
+    }
     setError(null)
     try {
-      const [lines, labs] = await Promise.all([
-        getCachedCellLines(study.id, () => listCellLines(study.id)),
-        listLabDatasets(study.id).catch(() => [] as LabDataset[]),
-      ])
-      setRows(lines)
-      setDatasets(labs)
+      applyRowsIfIdle(await getCachedCellLines(study.id, () => listCellLines(study.id)))
     } catch (e) {
       setError(toUserFacingError(e, "Could not load cell lines"))
     } finally {
-      setLoading(false)
+      setHydrating(false)
     }
-  }, [studyId])
+  }, [studyId, applyRowsIfIdle])
 
   useEffect(() => {
     void load()
@@ -199,6 +214,14 @@ export function CellLineBrowser({
         setPendingKeys((prev) => {
           const next = new Set(prev)
           next.delete(item.key)
+          pendingKeysRef.current = next
+          if (next.size === 0 && deferredFreshRef.current) {
+            const deferred = deferredFreshRef.current
+            deferredFreshRef.current = null
+            const merged = new Map(deferred.map((row) => [row.name.toLowerCase(), row]))
+            for (const row of rowsRef.current) merged.set(row.name.toLowerCase(), row)
+            setRows([...merged.values()])
+          }
           return next
         })
       }
@@ -321,7 +344,7 @@ export function CellLineBrowser({
               <button
                 type="button"
                 className="text-emerald-600 dark:text-emerald-400 font-semibold hover:underline cursor-pointer disabled:opacity-40"
-                disabled={loading || batchBusy || visible.every((item) => byName.has(item.name))}
+                disabled={batchBusy || visible.every((item) => byName.has(item.name))}
                 onClick={() => void selectAllVisible()}
               >
                 {batchBusy ? "Processing..." : `Select All ${filter !== "all" || query ? `(${visible.length})` : ""}`}
@@ -330,7 +353,7 @@ export function CellLineBrowser({
               <button
                 type="button"
                 className="text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 font-medium cursor-pointer disabled:opacity-40"
-                disabled={loading || batchBusy || selectedCount === 0}
+                disabled={batchBusy || selectedCount === 0}
                 onClick={() => void clearAllSelected()}
               >
                 Clear All
@@ -364,7 +387,7 @@ export function CellLineBrowser({
                   checked={checked}
                   viewing={current}
                   busy={isBusy}
-                  disabled={loading}
+                  disabled={false}
                   onOpen={open}
                   onToggle={toggle}
                 />
@@ -416,7 +439,7 @@ export function CellLineBrowser({
                 type="button"
                 className="phyto-select"
                 data-on={byName.has(viewing.name) ? "true" : "false"}
-                disabled={loading || pendingKeys.has(viewing.key)}
+                disabled={pendingKeys.has(viewing.key)}
                 onClick={() => void toggle(viewing)}
               >
                 {byName.has(viewing.name) ? (
@@ -450,7 +473,6 @@ export function CellLineBrowser({
               <li><span>Tissue</span><strong>{viewing.tissueOrigin ?? "—"}</strong></li>
               <li><span>Disease</span><strong>{viewing.diseaseContext ?? "—"}</strong></li>
             </ul>
-            <Measurements viewing={viewing} datasets={datasets} catalog={CATALOG_CELL_LINES} />
             <section className="phyto-block">
               <h3>Cell line overview</h3>
               <dl className="phyto-facts">
@@ -472,127 +494,45 @@ export function CellLineBrowser({
           Back
         </button>
         <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem", marginLeft: "auto", justifyContent: "flex-end" }}>
+          <button
+            type="button"
+            className="phyto-back"
+            disabled={continueDisabled}
+            onClick={handleContinueInSilico}
+            title="Skip remaining optional steps and proceed to In-Silico Screening"
+          >
+            Skip to In-Silico
+            <ArrowRight size={14} aria-hidden />
+          </button>
           {handleContinueNanoparticle ? (
             <button
               type="button"
-              className="phyto-select"
-              data-on="false"
-              disabled={continueDisabled || loading || rows.length === 0}
+              className="phyto-continue"
               onClick={handleContinueNanoparticle}
               title="Optional: configure Chitosan–TPP nanoparticle formulation before In-Silico"
             >
               Continue to Nanoparticle Formulation
-              <ArrowRight size={14} aria-hidden />
+              <ArrowRight size={15} aria-hidden />
             </button>
-          ) : null}
-          <button
-            type="button"
-            className="phyto-continue"
-            disabled={continueDisabled || loading || rows.length === 0}
-            onClick={handleContinueInSilico}
-            title="Skip nanoparticle formulation and proceed to In-Silico Screening"
-          >
-            Continue to In-Silico
-            <ArrowRight size={15} aria-hidden />
-          </button>
+          ) : (
+            <button
+              type="button"
+              className="phyto-continue"
+              disabled={continueDisabled}
+              onClick={handleContinueInSilico}
+              title="Proceed to In-Silico Screening"
+            >
+              Continue to In-Silico
+              <ArrowRight size={15} aria-hidden />
+            </button>
+          )}
         </div>
       </footer>
-      {handleContinueNanoparticle ? (
-        <p className="phyto-caption" style={{ marginTop: "0.55rem", textAlign: "right" }}>
-          Nanoparticle formulation is optional. Continue to In-Silico skips it and records that choice. Phytochemicals,
-          proteins, and cell lines stay selected either way.
-        </p>
-      ) : null}
+      <p className="phyto-caption" style={{ marginTop: "0.55rem", textAlign: "right" }}>
+        Cell lines are optional. Continue to Nanoparticle Formulation, or Skip to In-Silico to leave formulation
+        unresolved. Phytochemicals, proteins, and any selected cell lines stay saved.
+      </p>
     </div>
-  )
-}
-
-function Measurements({
-  viewing,
-  datasets,
-  catalog,
-}: {
-  viewing: CatalogCellLine
-  datasets: LabDataset[]
-  catalog: CatalogCellLine[]
-}) {
-  const mine = datasets.filter((row) => (row.cellLineName ?? "").toLowerCase() === viewing.name.toLowerCase())
-  const ic50 = mine.find((row) => row.ic50)?.ic50
-  const rows = mine.flatMap((row) =>
-    row.treatmentSummaries.map((summary) => ({
-      key: `${row.id}-${summary.treatmentCode}-${summary.metric}`,
-      assay: row.assayType,
-      ...summary,
-    })),
-  )
-  const comparison = catalog.flatMap((line) => {
-    const hit = datasets.find((row) => (row.cellLineName ?? "").toLowerCase() === line.name.toLowerCase() && row.ic50)
-    return hit?.ic50 ? [{ name: line.name, type: line.lineType, value: hit.ic50.value, unit: hit.ic50.unit }] : []
-  })
-  const max = Math.max(...comparison.map((item) => item.value), 0)
-
-  return (
-    <section className="phyto-block">
-      <h3>Experimental measurements</h3>
-      {mine.length === 0 ? (
-        <p className="phyto-missing">No experimental measurements are recorded for {viewing.name}.</p>
-      ) : (
-        <>
-          {ic50 ? (
-            <div className="phyto-metrics">
-              <div>
-                <span>IC50</span>
-                <strong>{ic50.value}</strong>
-                <small>{ic50.unit}</small>
-                <small>{ic50.method}</small>
-              </div>
-            </div>
-          ) : null}
-          {rows.length > 0 ? (
-            <table className="phyto-table">
-              <thead>
-                <tr>
-                  <th>Assay</th>
-                  <th>Treatment</th>
-                  <th>Metric</th>
-                  <th>Mean</th>
-                  <th>SD</th>
-                  <th>n</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((row) => (
-                  <tr key={row.key}>
-                    <td>{row.assay}</td>
-                    <td>{row.treatmentCode}</td>
-                    <td>{row.metric}</td>
-                    <td>{row.mean ?? "—"}</td>
-                    <td>{row.sd ?? "—"}</td>
-                    <td>{row.n ?? "—"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : null}
-        </>
-      )}
-      {comparison.length > 0 ? (
-        <div className="phyto-compare">
-          <h3>IC50 recorded in this study</h3>
-          <ul>
-            {comparison.map((item) => (
-              <li key={item.name} data-tone={item.type} data-current={item.name === viewing.name ? "true" : "false"}>
-                <span>{item.name}</span>
-                <span>
-                  <i style={{ width: `${max > 0 ? (item.value / max) * 100 : 0}%` }} />
-                </span>
-                <strong>{item.value} {item.unit}</strong>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-    </section>
   )
 }
 

@@ -1,4 +1,4 @@
-import { evidenceVersion } from "@/lib/ai/evidence-version"
+import { computeInterpretationEvidenceStamp } from "@/lib/ai/evidence-stamp"
 import { buildInterpretationFingerprint } from "@/lib/interpretation/evidenceCatalog"
 import { buildInterpretationStudyContext } from "@/lib/ai/interpretation-context"
 import { parseStructuredInterpretation, type StructuredInterpretation } from "@/lib/ai/interpretation-schema"
@@ -22,38 +22,61 @@ export interface StoredResearchInterpretation {
 
 const tails = new Map<string, Promise<unknown>>()
 
-export function ensureResearchInterpretation(studyId: string, actorId: string): Promise<StoredResearchInterpretation> {
+export function ensureResearchInterpretation(
+  studyId: string,
+  actorId: string,
+  options?: { force?: boolean },
+): Promise<StoredResearchInterpretation> {
   const previous = tails.get(studyId) ?? Promise.resolve()
-  const run = previous.then(() => produce(studyId, actorId), () => produce(studyId, actorId))
+  const run = previous.then(
+    () => produce(studyId, actorId, options),
+    () => produce(studyId, actorId, options),
+  )
   tails.set(studyId, run)
   return run
 }
 
-async function produce(studyId: string, actorId: string): Promise<StoredResearchInterpretation> {
+/** Read a stored AI interpretation without rebuilding study context (Stage 06 fast path). */
+export async function peekStoredResearchInterpretation(
+  studyId: string,
+): Promise<Omit<StoredResearchInterpretation, "cached"> | null> {
+  return readStoredAiInterpretation(studyId)
+}
+
+async function produce(
+  studyId: string,
+  actorId: string,
+  options?: { force?: boolean },
+): Promise<StoredResearchInterpretation> {
+  const stamp = await computeInterpretationEvidenceStamp(studyId)
+  if (!options?.force) {
+    const cached = await readCached(studyId, stamp)
+    if (cached) return { ...cached, cached: true }
+  }
+
   const built = await buildInterpretationStudyContext(studyId)
-  const version = evidenceVersion(built.context)
-  const cached = await readCached(studyId, version)
-  if (cached) return { ...cached, cached: true }
   if (!allowAiRequest(actorId)) throw new Error("rate_limited")
   const reply = await completeStructuredInterpretation(built.context)
   const interpretation = parseStructuredInterpretation(reply)
   if (!interpretation) throw new Error("invalid_interpretation")
   const generatedAt = new Date().toISOString()
-  await writeInterpretation(studyId, actorId, version, generatedAt, interpretation, built.summary)
+  await writeInterpretation(studyId, actorId, stamp, generatedAt, interpretation, built.summary)
   return {
     id: AI_INTERPRETATION_ID,
     interpretation,
     evidenceUsed: built.summary,
     generatedAt,
-    evidenceVersion: version,
+    evidenceVersion: stamp,
     cached: false,
   }
 }
 
-async function readCached(studyId: string, version: string): Promise<Omit<StoredResearchInterpretation, "cached"> | null> {
+async function readStoredAiInterpretation(
+  studyId: string,
+): Promise<Omit<StoredResearchInterpretation, "cached"> | null> {
   const row = await queryOne<any>(
     "SELECT * FROM interpretations WHERE study_id = ? AND id = ?",
-    [studyId, AI_INTERPRETATION_ID]
+    [studyId, AI_INTERPRETATION_ID],
   )
   if (!row) return null
   let parsed: Interpretation
@@ -62,7 +85,7 @@ async function readCached(studyId: string, version: string): Promise<Omit<Stored
   } catch {
     return null
   }
-  if (parsed.generatedBy !== "ai" || parsed.evidenceVersion !== version) return null
+  if (parsed.generatedBy !== "ai") return null
   const interpretation = fromRecord(parsed)
   if (!interpretation) return null
   return {
@@ -70,8 +93,18 @@ async function readCached(studyId: string, version: string): Promise<Omit<Stored
     interpretation,
     evidenceUsed: evidenceFrom(parsed),
     generatedAt: parsed.generatedAt || parsed.aiAssistance?.generatedAt || parsed.updatedAt,
-    evidenceVersion: version,
+    evidenceVersion: parsed.evidenceVersion || "",
   }
+}
+
+async function readCached(
+  studyId: string,
+  stamp: string,
+): Promise<Omit<StoredResearchInterpretation, "cached"> | null> {
+  const stored = await readStoredAiInterpretation(studyId)
+  if (!stored) return null
+  if (!stored.evidenceVersion || stored.evidenceVersion !== stamp) return null
+  return stored
 }
 
 async function writeInterpretation(
@@ -96,6 +129,8 @@ async function writeInterpretation(
     title: "Research AI Interpretation",
     body: interpretation.overallInterpretation,
     interpretationText: interpretation.overallInterpretation,
+    computationalSummary: interpretation.computationalFindings ?? "",
+    experimentalSummary: interpretation.laboratoryFindings ?? "",
     comparisonSummary: interpretation.computationalVsExperimental,
     limitations: interpretation.limitations,
     conclusion: interpretation.conclusion,
@@ -123,7 +158,8 @@ async function writeInterpretation(
       },
     },
     hypothesisAssessment: "not_assessed",
-    status: "final",
+    // Draft until the researcher confirms Stage 06 with Complete Analysis.
+    status: "draft",
     sourceFingerprint: buildInterpretationFingerprint([]),
     freshness: "CURRENT",
     provenance: {
@@ -162,6 +198,8 @@ async function writeInterpretation(
     ) ON DUPLICATE KEY UPDATE
       title = VALUES(title),
       body = VALUES(body),
+      computational_summary = VALUES(computational_summary),
+      experimental_summary = VALUES(experimental_summary),
       comparison_summary = VALUES(comparison_summary),
       interpretation_text = VALUES(interpretation_text),
       limitations = VALUES(limitations),
@@ -175,6 +213,7 @@ async function writeInterpretation(
       ai_assistance = VALUES(ai_assistance),
       source_fingerprint = VALUES(source_fingerprint),
       provenance = VALUES(provenance),
+      status = IF(status = 'final', status, VALUES(status)),
       updated_at = VALUES(updated_at),
       updated_by = VALUES(updated_by)`,
     [
@@ -223,6 +262,8 @@ function fromRecord(record: Interpretation): StructuredInterpretation | null {
   return parseStructuredInterpretation(JSON.stringify({
     overallInterpretation: record.interpretationText || record.body || "",
     computationalVsExperimental: record.comparisonSummary || "",
+    computationalFindings: record.computationalSummary || null,
+    laboratoryFindings: record.experimentalSummary || null,
     endpointFindings: record.endpointFindings ?? {},
     limitations: record.limitations || "",
     conclusion: record.conclusion || "",

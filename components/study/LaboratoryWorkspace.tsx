@@ -8,6 +8,7 @@ import { AskAiLink } from "@/components/ai/ask-ai-link"
 import { assistantFocusId } from "@/lib/ai/focus"
 import { useAuth } from "@/components/providers/AuthProvider"
 import { useStudy } from "@/components/providers/StudyProvider"
+import { useWorkflowStatus } from "@/components/study/WorkflowStatus"
 import { EvidenceBadge } from "@/components/ui/EvidenceBadge"
 import type {
   CellLineRecord,
@@ -59,11 +60,10 @@ import {
 import { runMatchesSubject, subjectsForModule } from "@/lib/predictions/modules"
 import {
   createLabDataset,
-  createLabReplicate,
   deleteLabDataset,
-  deleteLabReplicate,
   listLabDatasets,
   listLabReplicates,
+  saveLabAssayWithReplicates,
   updateLabDataset,
 } from "@/lib/repositories/labRepository"
 import { listCellLines, listCompounds, listProteins } from "@/lib/repositories/researchDataRepository"
@@ -73,6 +73,7 @@ import {
   getCachedProteins,
 } from "@/lib/workflow/studyCatalogCache"
 import { listPredictionRuns } from "@/lib/repositories/scientificRunRepository"
+import { studyPath } from "@/lib/workflow/studyFlow"
 
 const REPS: LabReplicateCode[] = ["R1", "R2", "R3"]
 const CODES: LabTreatmentCode[] = ["T1", "T2", "T3", "T4", "T5", "T6"]
@@ -206,7 +207,6 @@ export interface LaboratoryWorkspaceProps {
 
 export function LaboratoryWorkspace({
   tab,
-  onTabAction,
   onBackAction,
   onContinueAction,
   onChangedAction,
@@ -215,13 +215,17 @@ export function LaboratoryWorkspace({
   missing = [],
   checkError = null,
 }: LaboratoryWorkspaceProps) {
-  const handleTab = onTabAction ?? (() => {})
   const handleBack = onBackAction ?? (() => {})
   const handleContinue = onContinueAction ?? (() => {})
   const handleChanged = onChangedAction ?? (() => {})
   const { user } = useAuth()
   const { activeStudy, updateActiveStudy } = useStudy()
+  const { refresh: refreshReadiness } = useWorkflowStatus()
   const studyId = activeStudy?.id ?? null
+  const notifyLabProgress = useCallback(() => {
+    handleChanged()
+    void refreshReadiness({ force: true })
+  }, [handleChanged, refreshReadiness])
   const activeStudyRef = useRef(activeStudy)
   activeStudyRef.current = activeStudy
   const loadGenerationRef = useRef(0)
@@ -247,6 +251,24 @@ export function LaboratoryWorkspace({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<"all" | "recorded" | "pending">("all")
   const [showPicked, setShowPicked] = useState(false)
+  const [toast, setToast] = useState<string | null>(null)
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const savingRef = useRef(false)
+
+  const showToast = useCallback((message: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    setToast(message)
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null)
+      toastTimerRef.current = null
+    }, 3200)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    }
+  }, [])
 
   /**
    * Fetch laboratory records for the active study.
@@ -349,17 +371,27 @@ export function LaboratoryWorkspace({
   const [selectedTab, setSelectedTab] = useState<string>(() => {
     return ["dpph", "mtt", "ldh", "ros", "bax", "hippo-yap", "characterization"].includes(tab) ? tab : "dpph"
   })
+  const routeTabRef = useRef(tab)
 
+  // Follow Next.js route tab changes only (pipeline/sidebar navigation). Do not overwrite local assay clicks.
   useEffect(() => {
-    if (tab && tab !== "coverage" && tab !== selectedTab) {
-      setSelectedTab(tab)
-    }
-  }, [tab, selectedTab])
+    if (tab === routeTabRef.current) return
+    routeTabRef.current = tab
+    if (tab && tab !== "coverage") setSelectedTab(tab)
+  }, [tab])
+
+  const syncLabTabUrl = useCallback((nextTab: string) => {
+    if (!studyId || typeof window === "undefined") return
+    const nextPath = studyPath(studyId, "laboratory", nextTab)
+    if (window.location.pathname === nextPath) return
+    // Update the address bar without a Next.js route transition so Stage 05 does not remount/reload.
+    window.history.replaceState(window.history.state ?? {}, "", nextPath)
+  }, [studyId])
 
   const selectTab = (nextTab: string) => {
     setSelectedTab(nextTab)
-    handleTab(nextTab)
     setMobilePane("detail")
+    syncLabTabUrl(nextTab)
   }
 
   const resolvedTab = selectedTab || (sectionTab === "coverage" ? (visible[0]?.tab ?? "dpph") : sectionTab)
@@ -379,16 +411,15 @@ export function LaboratoryWorkspace({
     })
   }, [visible, datasets, sections, activeStudy?.laboratoryOmissions, filter, query])
 
-  // One-shot: leave the legacy "coverage" URL for the first assay without re-pushing on every render.
+  // One-shot: leave the legacy "coverage" URL for the first assay without a full Next.js navigation.
   const firstVisibleTab = visible[0]?.tab ?? null
   useEffect(() => {
     if (loading || sectionTab !== "coverage" || !firstVisibleTab) return
     if (coverageRedirectRef.current === studyId) return
     coverageRedirectRef.current = studyId
-    handleTab(firstVisibleTab)
-    // Intentionally omit handleTab from deps — parent often passes an unstable callback.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, sectionTab, firstVisibleTab, studyId])
+    setSelectedTab(firstVisibleTab)
+    syncLabTabUrl(firstVisibleTab)
+  }, [loading, sectionTab, firstVisibleTab, studyId, syncLabTabUrl])
 
   useEffect(() => {
     setFlexOpen(false)
@@ -401,11 +432,17 @@ export function LaboratoryWorkspace({
     stored: sections,
     omissions: activeStudy?.laboratoryOmissions,
   })
-  const done = coverage.resolved >= coverage.endpoints
+  /** Workflow progression: at least one experimental result — not all six endpoints. */
+  const workflowComplete = coverage.tested >= 1
+  const allEndpointsAddressed = coverage.resolved >= coverage.endpoints && coverage.endpoints > 0
   const hepg2 = cellLines.find((line) => /hepg2/i.test(line.name))
   const names = compounds.map((row) => row.name).sort((a, b) => a.localeCompare(b))
 
-  const saveCoverage = async (nextSections: LaboratorySectionSelection, nextOmissions: LaboratoryOmissions) => {
+  const saveCoverage = async (
+    nextSections: LaboratorySectionSelection,
+    nextOmissions: LaboratoryOmissions,
+    options?: { notify?: boolean },
+  ) => {
     setSections(nextSections)
     setError(null)
     try {
@@ -414,10 +451,11 @@ export function LaboratoryWorkspace({
         laboratoryOmissions: nextOmissions,
         laboratoryEvidenceAt: new Date().toISOString(),
       })
-      handleChanged()
+      if (options?.notify !== false) handleChanged()
     } catch (e) {
       setSections(activeStudy?.laboratorySections)
       setError(toUserFacingError(e, "Could not update this endpoint."))
+      throw e
     }
   }
 
@@ -433,18 +471,48 @@ export function LaboratoryWorkspace({
     )
   }
 
-  const clearNotTested = async (key: LaboratorySectionKey) => {
+  /** Clear a not-tested mark only when one exists; skip full readiness refresh on the hot save path. */
+  const clearNotTested = async (key: LaboratorySectionKey, options?: { notify?: boolean }) => {
     if (!activeStudy) return
+    const hasOmission = Boolean(activeStudy.laboratoryOmissions?.[key])
+    const alreadyIncluded = activeStudy.laboratorySections?.[key] !== false
+    if (!hasOmission && alreadyIncluded) {
+      // Still stamp evidence time so workflow progress stays current without a heavy reload.
+      try {
+        await updateActiveStudy({ laboratoryEvidenceAt: new Date().toISOString() })
+      } catch {
+        // Dataset already persisted; evidence stamp is non-blocking.
+      }
+      return
+    }
     const nextSections = { ...activeStudy.laboratorySections, [key]: true }
     const nextOmissions = { ...activeStudy.laboratoryOmissions }
     delete nextOmissions[key]
-    await saveCoverage(nextSections, nextOmissions)
+    await saveCoverage(nextSections, nextOmissions, { notify: options?.notify ?? false })
   }
 
-  const isCompleteValidation = coverage.tested === coverage.endpoints && coverage.endpoints > 0
+  const applySavedDataset = useCallback((saved: LabDataset, assayReplicates?: LabReplicate[]) => {
+    setDatasets((current) => {
+      const without = current.filter((row) => row.id !== saved.id)
+      return [...without, saved]
+    })
+    if (assayReplicates && (saved.assayType === "dpph" || saved.assayType === "ldh")) {
+      setReplicates((current) => ({
+        ...current,
+        [saved.assayType as "dpph" | "ldh"]: assayReplicates,
+      }))
+    }
+  }, [])
+
+  const isCompleteValidation = workflowComplete
 
   return (
     <div className="nano-setup">
+      {toast ? (
+        <div className="lab-save-toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      ) : null}
       <header className="nano-setup-intro nano-setup-intro--compact">
         <div className="nano-setup-intro-copy">
           <span className="nano-setup-mark" aria-hidden>
@@ -461,7 +529,7 @@ export function LaboratoryWorkspace({
             <p className="nano-setup-lead">
               Record available laboratory results and identify computational endpoints that were not experimentally tested.
             </p>
-            <AskAiLink context={assistantFocusId(sectionTab === "coverage" ? "laboratory" : sectionTab)} />
+            <AskAiLink context={assistantFocusId(resolvedTab === "coverage" ? "laboratory" : resolvedTab)} />
           </div>
         </div>
         <div className="nano-setup-progress" aria-live="polite">
@@ -748,7 +816,11 @@ export function LaboratoryWorkspace({
       )}
 
       <p className="nano-setup-note" role="status">
-        {done ? "Laboratory Validation Completed ✓ " : ""}
+        {workflowComplete
+          ? allEndpointsAddressed
+            ? "Laboratory Validation Completed ✓ All endpoints are recorded or marked not tested. "
+            : `Laboratory Validation ready ✓ ${coverage.tested} of ${coverage.endpoints} recorded — remaining endpoints stay pending (not experimental evidence). `
+          : ""}
         Analysis can continue with the laboratory evidence currently available. Missing experiments will be identified in the final interpretation.
       </p>
 
@@ -759,32 +831,39 @@ export function LaboratoryWorkspace({
           replicates={replicates[active.endpoint]}
           hepg2={hepg2}
           nanoparticle={nanoparticle}
-          onClose={() => setEntryOpen(false)}
+          onClose={() => {
+            if (!savingRef.current) setEntryOpen(false)
+          }}
           onSave={async (input, rows) => {
-            if (!activeStudy || !user) return
-            const actor = { id: user.uid }
-            const existing = latestDataset(datasets, active.endpoint)
-            const saved = existing
-              ? await updateLabDataset(activeStudy.id, existing.id, actor, input)
-              : await createLabDataset(activeStudy.id, actor, input)
-            const previous = existing ? await listLabReplicates(activeStudy.id, saved.id) : []
-            for (const row of previous) await deleteLabReplicate(activeStudy.id, saved.id, row.id, actor)
-            for (const row of rows) {
-              await createLabReplicate(activeStudy.id, saved.id, actor, {
-                treatmentCode: row.treatmentCode,
-                replicateCode: row.replicateCode,
-                replicateN: row.replicateCode === "R1" ? 1 : row.replicateCode === "R2" ? 2 : 3,
-                concentration: row.concentration,
-                concentrationUnit: row.concentrationUnit,
-                measurements: row.measurements,
-                dataClass: "RAW_EXPERIMENTAL",
+            if (!activeStudy || !user) throw new Error("Sign in and select a study before saving laboratory results.")
+            if (savingRef.current) return
+            savingRef.current = true
+            try {
+              const existing = latestDataset(datasets, active.endpoint)
+              const { dataset: saved, replicates: savedRows } = await saveLabAssayWithReplicates(
+                activeStudy.id,
+                { id: user.uid },
+                input,
+                rows.map((row) => ({
+                  treatmentCode: row.treatmentCode,
+                  replicateCode: row.replicateCode,
+                  replicateN: row.replicateCode === "R1" ? 1 : row.replicateCode === "R2" ? 2 : 3,
+                  concentration: row.concentration,
+                  concentrationUnit: row.concentrationUnit,
+                  measurements: row.measurements,
+                })),
+                existing ? { existingDatasetId: existing.id } : undefined,
+              )
+              applySavedDataset(saved, savedRows)
+              setEntryOpen(false)
+              showToast("Laboratory result saved successfully!")
+              notifyLabProgress()
+              void clearNotTested(active.id, { notify: false }).catch(() => {
+                void load({ soft: true })
               })
+            } finally {
+              savingRef.current = false
             }
-            await updateLabDataset(activeStudy.id, saved.id, actor, input)
-            await clearNotTested(active.id)
-            setEntryOpen(false)
-            await load({ soft: true })
-            handleChanged()
           }}
         />
       ) : null}
@@ -797,18 +876,30 @@ export function LaboratoryWorkspace({
           proteins={proteins.map((row) => ({ id: row.id, name: row.name }))}
           defaultCellLineId={hepg2?.id ?? cellLines[0]?.id}
           dataset={latestDataset(datasets, active.endpoint)}
-          onClose={() => setFlexOpen(false)}
+          onClose={() => {
+            if (!savingRef.current) setFlexOpen(false)
+          }}
           onSave={async (input) => {
-            if (!activeStudy || !user) return
-            const actor = { id: user.uid }
-            const existing = latestDataset(datasets, active.endpoint)
-            if (existing) await updateLabDataset(activeStudy.id, existing.id, actor, input)
-            else await createLabDataset(activeStudy.id, actor, input)
-            await clearNotTested(active.id)
-            setFlexOpen(false)
-            setShowResult(true)
-            await load({ soft: true })
-            handleChanged()
+            if (!activeStudy || !user) throw new Error("Sign in and select a study before saving laboratory results.")
+            if (savingRef.current) return
+            savingRef.current = true
+            try {
+              const actor = { id: user.uid }
+              const existing = latestDataset(datasets, active.endpoint)
+              const saved = existing
+                ? await updateLabDataset(activeStudy.id, existing.id, actor, input)
+                : await createLabDataset(activeStudy.id, actor, input)
+              applySavedDataset(saved)
+              setFlexOpen(false)
+              setShowResult(true)
+              showToast("Laboratory result saved successfully!")
+              notifyLabProgress()
+              void clearNotTested(active.id, { notify: false }).catch(() => {
+                void load({ soft: true })
+              })
+            } finally {
+              savingRef.current = false
+            }
           }}
         />
       ) : null}
@@ -816,16 +907,29 @@ export function LaboratoryWorkspace({
       {charOpen ? (
         <CharacterizationDialog
           dataset={charOpen === "new" ? undefined : charOpen}
-          onClose={() => setCharOpen(null)}
+          onClose={() => {
+            if (!savingRef.current) setCharOpen(null)
+          }}
           onSave={async (input) => {
-            if (!activeStudy || !user) return
-            const actor = { id: user.uid }
-            if (charOpen !== "new") await updateLabDataset(activeStudy.id, charOpen.id, actor, input)
-            else await createLabDataset(activeStudy.id, actor, input)
-            await updateActiveStudy({ laboratoryEvidenceAt: new Date().toISOString() })
-            setCharOpen(null)
-            await load({ soft: true })
-            handleChanged()
+            if (!activeStudy || !user) throw new Error("Sign in and select a study before saving laboratory results.")
+            if (savingRef.current) return
+            savingRef.current = true
+            try {
+              const actor = { id: user.uid }
+              const saved =
+                charOpen !== "new"
+                  ? await updateLabDataset(activeStudy.id, charOpen.id, actor, input)
+                  : await createLabDataset(activeStudy.id, actor, input)
+              applySavedDataset(saved)
+              setCharOpen(null)
+              showToast("Laboratory result saved successfully!")
+              notifyLabProgress()
+              void updateActiveStudy({ laboratoryEvidenceAt: new Date().toISOString() }).catch(() => {
+                /* evidence stamp is non-blocking after a confirmed MySQL save */
+              })
+            } finally {
+              savingRef.current = false
+            }
           }}
         />
       ) : null}
@@ -1447,14 +1551,18 @@ function AssayDialog({
         </header>
         <form id="lab-entry" className="dock-import-body" onSubmit={(event) => {
           event.preventDefault()
+          if (busy) return
           setBusy(true)
           setMessage(null)
           try {
             const built = buildAssayInput(assay, draft, hepg2)
-            void onSave(built.input, built.rows).catch((e) => {
-              setMessage(toUserFacingError(e, "The laboratory results could not be saved."))
-              setBusy(false)
-            })
+            void onSave(built.input, built.rows)
+              .catch((e) => {
+                setMessage(toUserFacingError(e, "The laboratory results could not be saved."))
+              })
+              .finally(() => {
+                setBusy(false)
+              })
           } catch (e) {
             setMessage(e instanceof Error ? e.message : "The laboratory results could not be saved.")
             setBusy(false)
@@ -1462,15 +1570,25 @@ function AssayDialog({
         }}>
           <div className="dock-field-row">
             <label>Experiment date<input type="date" value={draft.date} onChange={set("date")} required /></label>
-            <label>Researcher / operator<input value={draft.operator} onChange={set("operator")} /></label>
+            <label>Sample / batch<input value={draft.batch} onChange={set("batch")} /></label>
           </div>
           <div className="dock-field-row">
-            <label>Sample / batch<input value={draft.batch} onChange={set("batch")} /></label>
             <label>Instrument<input value={draft.instrument} onChange={set("instrument")} /></label>
+            {assay === "dpph" ? (
+              <label>
+                Ascorbic acid concentration (µg/mL)
+                <input
+                  value={draft.ascorbic}
+                  onChange={set("ascorbic")}
+                  inputMode="decimal"
+                  placeholder="e.g. 50"
+                />
+              </label>
+            ) : (
+              <span />
+            )}
           </div>
-          {assay === "dpph" ? (
-            <label>Ascorbic acid concentration (µg/mL)<input value={draft.ascorbic} onChange={set("ascorbic")} inputMode="decimal" /></label>
-          ) : (
+          {assay === "dpph" ? null : (
             <>
               <div
                 style={{
@@ -1620,22 +1738,28 @@ function AssayDialog({
           </div>
           <p className="dock-note">Absorbance at {assay === "dpph" ? "517 nm" : "490 nm"}. Leave a cell blank when that replicate was not measured.</p>
           <div className="dock-field-row">
-            <label>IC50<input value={draft.ic50} onChange={set("ic50")} inputMode="decimal" /></label>
+            <label>IC50<input value={draft.ic50} onChange={set("ic50")} inputMode="decimal" placeholder="e.g. 42.5 (optional)" /></label>
             <label>IC50 unit<input value={draft.ic50Unit} onChange={set("ic50Unit")} placeholder="µg/mL" /></label>
           </div>
-          <label>IC50 method<input value={draft.ic50Method} onChange={set("ic50Method")} placeholder="Method used outside HEPATOTEA" /></label>
+          <label>IC50 method<input value={draft.ic50Method} onChange={set("ic50Method")} placeholder="Method used outside HEPATOTEA (optional)" /></label>
           {assay === "ldh" ? (
             <p className="dock-note">
               Selectivity Index is not calculated from LDH absorbance alone. After save, the SI display reflects this
               nanoparticle include/skip setup without inventing a comparator ratio.
             </p>
           ) : null}
-          <label>Notes<textarea value={draft.notes} onChange={set("notes")} rows={2} /></label>
+          {busy ? (
+            <p className="lab-save-progress" role="status" aria-live="polite">
+              Saving result…
+            </p>
+          ) : null}
           {message ? <p role="alert">{message}</p> : null}
         </form>
         <div className="dock-import-actions">
           <button type="button" className="phyto-back" onClick={onClose} disabled={busy}>Cancel</button>
-          <button type="submit" form="lab-entry" className="phyto-continue" disabled={busy}>{busy ? "Saving…" : "Save Laboratory Results"}</button>
+          <button type="submit" form="lab-entry" className="phyto-continue" disabled={busy}>
+            {busy ? "Saving result…" : "Save Laboratory Results"}
+          </button>
         </div>
       </div>
     </div>,
@@ -1774,14 +1898,18 @@ function CharacterizationDialog({
         </header>
         <form id="char-entry" className="dock-import-body" onSubmit={(event) => {
           event.preventDefault()
+          if (busy) return
           setBusy(true)
           setMessage(null)
           try {
             const input = buildCharacterizationInput(draft)
-            void onSave(input).catch((e) => {
-              setMessage(toUserFacingError(e, "The characterization result could not be saved."))
-              setBusy(false)
-            })
+            void onSave(input)
+              .catch((e) => {
+                setMessage(toUserFacingError(e, "The characterization result could not be saved."))
+              })
+              .finally(() => {
+                setBusy(false)
+              })
           } catch (e) {
             setMessage(e instanceof Error ? e.message : "The characterization result could not be saved.")
             setBusy(false)
@@ -1824,12 +1952,19 @@ function CharacterizationDialog({
               </div>
             </>
           )}
-          <label>Notes<textarea value={draft.notes} onChange={set("notes")} rows={2} /></label>
+          <label>Notes<textarea value={draft.notes} onChange={set("notes")} rows={2} disabled={busy} /></label>
+          {busy ? (
+            <p className="lab-save-progress" role="status" aria-live="polite">
+              Saving result…
+            </p>
+          ) : null}
           {message ? <p role="alert">{message}</p> : null}
         </form>
         <div className="dock-import-actions">
           <button type="button" className="phyto-back" onClick={onClose} disabled={busy}>Cancel</button>
-          <button type="submit" form="char-entry" className="phyto-continue" disabled={busy}>{busy ? "Saving…" : "Save Result"}</button>
+          <button type="submit" form="char-entry" className="phyto-continue" disabled={busy}>
+            {busy ? "Saving result…" : "Save Result"}
+          </button>
         </div>
       </div>
     </div>,
@@ -1918,7 +2053,9 @@ function buildAssayInput(
   let ascorbic: number | undefined
   if (assay === "dpph" && draft.ascorbic.trim()) {
     ascorbic = Number(draft.ascorbic)
-    if (!Number.isFinite(ascorbic)) throw new Error("Ascorbic acid concentration must be a number.")
+    if (!Number.isFinite(ascorbic)) {
+      throw new Error("Ascorbic acid concentration must be a number in µg/mL (for example 50). Leave blank if not recorded.")
+    }
   }
   const rows: LabReplicate[] = []
   for (const code of CODES) {
@@ -1947,12 +2084,14 @@ function buildAssayInput(
   if (!rows.length) throw new Error("Enter at least one absorbance.")
   const derived = deriveExperimentalResults(assay, rows)
   let ic50: LabDatasetInput["ic50"]
-  if (draft.ic50.trim() || draft.ic50Method.trim()) {
+  if (draft.ic50.trim() || draft.ic50Method.trim() || draft.ic50Unit.trim()) {
     if (!draft.ic50.trim() || !draft.ic50Method.trim()) {
-      throw new Error("An IC50 needs both the value and the method used to calculate it.")
+      throw new Error("An IC50 needs both a numeric value and the method used to calculate it. Clear all IC50 fields to skip.")
     }
     const value = Number(draft.ic50)
-    if (!Number.isFinite(value)) throw new Error("IC50 must be a number.")
+    if (!Number.isFinite(value)) {
+      throw new Error("IC50 must be a number (for example 42.5). Clear the IC50 fields if you are not recording one.")
+    }
     ic50 = {
       value,
       unit: draft.ic50Unit.trim() || "µg/mL",

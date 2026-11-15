@@ -1,6 +1,10 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { listDockingOutcomes, getDockingRun } from "@/lib/repositories/scientificRunRepository"
+import {
+  listDockingOutcomes,
+  listDockingReadinessSummary,
+  getDockingRun,
+} from "@/lib/repositories/scientificRunRepository"
 import { listStudiesForUser } from "@/lib/repositories/studyRepository"
 import { loadStudyReadiness } from "@/lib/workflow/loadStudyReadiness"
 import { queryOne } from "@/lib/db/mysql"
@@ -19,10 +23,11 @@ test("performance regression: listDockingOutcomes uses lightweight payload by de
   assert.ok(Array.isArray(outcomes.completed))
   assert.ok(Array.isArray(outcomes.allRuns))
 
-  // By default, poseModel is omitted in bulk listing for performance
+  // By default, poseModel and real modes payloads are omitted in bulk listing for performance
   const matched = outcomes.allRuns.find((r) => r.id === row.id)
   if (matched) {
     assert.equal(matched.poseModel, undefined, "Bulk outcomes should omit heavy poseModel")
+    assert.equal(matched.interactions?.length ?? 0, 0, "Bulk outcomes should omit interactions payload")
   }
 
   // On-demand detail retrieval for a single run preserves the full poseModel
@@ -40,6 +45,21 @@ test("performance regression: listStudiesForUser returns cleanly with batched me
   for (const s of studies) {
     assert.ok(s.id)
     assert.ok(Array.isArray(s.memberIds), "Batched memberIds must be an array")
+  }
+})
+
+test("performance regression: listDockingReadinessSummary omits modes payloads", async () => {
+  const summary = await listDockingReadinessSummary("non-existent-study")
+  assert.deepEqual(summary.runs, [])
+  assert.deepEqual(summary.skipped, [])
+
+  const row = await queryOne<any>("SELECT study_id FROM docking_runs LIMIT 1")
+  if (!row) return
+  const live = await listDockingReadinessSummary(row.study_id)
+  assert.ok(Array.isArray(live.runs))
+  for (const run of live.runs) {
+    assert.equal(typeof run.modesCount, "number")
+    assert.ok(!("modes" in run), "Readiness summary must not include modes arrays")
   }
 })
 

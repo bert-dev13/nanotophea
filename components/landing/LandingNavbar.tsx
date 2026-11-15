@@ -42,7 +42,7 @@ export function LandingNavbar() {
       <div className="lp-wrap lp-nav-bar">
         <a href="#top" className="lp-lockup group">
           <div className="login-pulse-ring relative rounded-xl border border-[var(--lp-badge-border)] bg-[var(--lp-surface-elevated)] p-1 shadow-md">
-            <BrandLogo size="sm" priority />
+            <BrandLogo size="sm" />
           </div>
           <span>
             <span className="lp-word transition-colors group-hover:text-[var(--lp-green)]">HEPATOTEA</span>

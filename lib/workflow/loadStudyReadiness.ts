@@ -14,7 +14,7 @@ import { listComparisons } from "@/lib/repositories/comparisonRepository"
 import { listInterpretations } from "@/lib/repositories/interpretationRepository"
 import {
   listAdmetRuns,
-  listDockingOutcomes,
+  listDockingReadinessSummary,
   listPredictionRuns,
 } from "@/lib/repositories/scientificRunRepository"
 import { listStatisticsAnalyses } from "@/lib/repositories/statisticsRepository"
@@ -29,6 +29,7 @@ function dockingProgress(
     proteinId: string
     status?: string
     dockingStatus?: string
+    modesCount?: number
     modes?: unknown[]
     bestBindingAffinityKcalMol?: number | null
   }[],
@@ -40,8 +41,13 @@ function dockingProgress(
   for (const run of runs) {
     if (!proteinIds.has(run.proteinId) || !compoundIds.has(run.compoundId)) continue
     const key = `${run.compoundId}:${run.proteinId}`
-    const modes = Array.isArray(run.modes) ? run.modes : []
-    if (modes.length > 0 && Number.isFinite(run.bestBindingAffinityKcalMol)) {
+    const modesLen =
+      typeof run.modesCount === "number"
+        ? run.modesCount
+        : Array.isArray(run.modes)
+          ? run.modes.length
+          : 0
+    if (modesLen > 0 && Number.isFinite(run.bestBindingAffinityKcalMol)) {
       completed.add(key)
       continue
     }
@@ -70,7 +76,7 @@ export async function loadStudyReadiness(studyId: string): Promise<StudyReadines
     cellLines,
     references,
     admetRuns,
-    dockingRuns,
+    dockingSummary,
     predictionRuns,
     labDatasets,
     statistics,
@@ -85,13 +91,7 @@ export async function loadStudyReadiness(studyId: string): Promise<StudyReadines
     listCellLines(studyId).catch(() => []),
     listReferences(studyId).catch(() => []),
     listAdmetRuns(studyId).catch(() => []),
-    listDockingOutcomes(studyId).catch(() => ({
-      completed: [],
-      skipped: [],
-      allRuns: [],
-      runsByPair: {},
-      pairs: [],
-    })),
+    listDockingReadinessSummary(studyId).catch(() => ({ runs: [], skipped: [] })),
     listPredictionRuns(studyId).catch(() => []),
     listLabDatasets(studyId).catch(() => []),
     listStatisticsAnalyses(studyId).catch(() => []),
@@ -100,7 +100,6 @@ export async function loadStudyReadiness(studyId: string): Promise<StudyReadines
     getStudy(studyId),
   ])
 
-  const biological = new Set(["dpph", "mtt", "ldh", "ros", "bax", "hippo_yap"])
   const labDpph = labDatasets.filter((d) => assayOf(d) === "dpph").length
   const labLdh = labDatasets.filter((d) => assayOf(d) === "ldh").length
 
@@ -153,6 +152,16 @@ export async function loadStudyReadiness(studyId: string): Promise<StudyReadines
 
   const screenedIdSet = new Set(screenedCompoundIds(compounds.map((c) => c.id), admetRuns))
   const eligibleCompounds = compounds.filter((c) => screenedIdSet.has(c.id))
+  // Keep only the newest run per compound×protein (query is ordered newest-first).
+  const latestDockingRuns = []
+  const seenPairs = new Set<string>()
+  for (const run of dockingSummary.runs) {
+    const key = `${run.compoundId}:${run.proteinId}`
+    if (seenPairs.has(key)) continue
+    seenPairs.add(key)
+    latestDockingRuns.push(run)
+  }
+  const dockingRows = [...latestDockingRuns, ...dockingSummary.skipped]
 
   return emptyReadiness({
     formulations: formulations.length + (nanoparticle ? 1 : 0),
@@ -162,8 +171,12 @@ export async function loadStudyReadiness(studyId: string): Promise<StudyReadines
     cellLines: cellLines.length,
     references: references.length,
     admetRuns: admetRuns.length,
-    dockingRuns: dockingRuns.completed.length + dockingRuns.skipped.length,
-    ...dockingProgress(eligibleCompounds.length > 0 ? eligibleCompounds : compounds, proteins, [...dockingRuns.completed, ...dockingRuns.skipped]),
+    dockingRuns: latestDockingRuns.length + dockingSummary.skipped.length,
+    ...dockingProgress(
+      eligibleCompounds.length > 0 ? eligibleCompounds : compounds,
+      proteins,
+      dockingRows,
+    ),
     predictionRuns: predictionRuns.length,
     predictionRequired: predictions.required,
     predictionRecorded: predictions.recorded,
@@ -190,6 +203,7 @@ export async function loadStudyReadiness(studyId: string): Promise<StudyReadines
     interpretationFinal: interpretations.filter(
       (row) => row.status === "final" && interpretationFilled(row),
     ).length,
+    analysisFinalized: Boolean(study?.analysisFinalizedAt),
     laboratoryChangedAfterAnalysis,
   })
 }

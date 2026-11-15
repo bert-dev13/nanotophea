@@ -27,7 +27,7 @@ import type { PubChemCompound } from "@/lib/scientific/types"
 import type { Compound } from "@/lib/domain/models"
 import { toUserFacingError } from "@/lib/errors/userFacing"
 import { createCompound, deleteCompound, listCompounds, listGlobalPhytochemicals } from "@/lib/repositories/researchDataRepository"
-import { getCachedCompounds, invalidateStudyCatalog } from "@/lib/workflow/studyCatalogCache"
+import { getCachedCompounds, invalidateStudyCatalog, peekCachedCompounds } from "@/lib/workflow/studyCatalogCache"
 
 const FILTERS: Array<{ id: "all" | CompoundFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -50,10 +50,18 @@ export function PhytochemicalBrowser({
   const handleContinue = onContinueAction ?? (() => {})
   const { user } = useAuth()
   const { activeStudy } = useStudy()
+  const studyId = activeStudy?.id ?? null
   const [catalogItems, setCatalogItems] = useState<CatalogCompound[]>(CATALOG_COMPOUNDS)
-  const [rows, setRows] = useState<Compound[]>([])
-  const [loading, setLoading] = useState(true)
+  const [rows, setRows] = useState<Compound[]>(() =>
+    studyId ? peekCachedCompounds<Compound[]>(studyId) ?? [] : [],
+  )
+  const [, setHydrating] = useState(() => !(studyId && peekCachedCompounds(studyId)))
   const [pendingKeys, setPendingKeys] = useState<Set<string>>(new Set())
+  const pendingKeysRef = useRef(pendingKeys)
+  pendingKeysRef.current = pendingKeys
+  const deferredFreshRef = useRef<Compound[] | null>(null)
+  const rowsRef = useRef(rows)
+  rowsRef.current = rows
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("all")
@@ -67,7 +75,7 @@ export function PhytochemicalBrowser({
     if (changeDebounceTimer.current) clearTimeout(changeDebounceTimer.current)
     changeDebounceTimer.current = setTimeout(() => {
       handleChanged()
-    }, 300)
+    }, 450)
   }, [handleChanged])
 
   useEffect(() => {
@@ -76,33 +84,47 @@ export function PhytochemicalBrowser({
     }
   }, [])
 
-  const studyId = activeStudy?.id ?? null
   const activeStudyRef = useRef(activeStudy)
   activeStudyRef.current = activeStudy
+
+  const applyRowsIfIdle = useCallback((fresh: Compound[]) => {
+    if (pendingKeysRef.current.size > 0) {
+      deferredFreshRef.current = fresh
+      return
+    }
+    deferredFreshRef.current = null
+    setRows(fresh)
+  }, [])
 
   const load = useCallback(async () => {
     const study = activeStudyRef.current
     if (!study) {
-      setLoading(false)
+      setHydrating(false)
       return
     }
-    setLoading(true)
+    const peeked = peekCachedCompounds<Compound[]>(study.id)
+    if (peeked) {
+      applyRowsIfIdle(peeked)
+      setHydrating(false)
+    } else {
+      setHydrating(true)
+    }
     setError(null)
     try {
       const [studyRows, globalRows] = await Promise.all([
         getCachedCompounds(study.id, () => listCompounds(study.id)),
         listGlobalPhytochemicals(),
       ])
-      setRows(studyRows)
+      applyRowsIfIdle(studyRows)
       if (globalRows && globalRows.length > 0) {
         setCatalogItems(globalRows)
       }
     } catch (e) {
       setError(toUserFacingError(e, "Could not load phytochemicals"))
     } finally {
-      setLoading(false)
+      setHydrating(false)
     }
-  }, [studyId])
+  }, [studyId, applyRowsIfIdle])
 
   useEffect(() => {
     void load()
@@ -216,6 +238,14 @@ export function PhytochemicalBrowser({
         setPendingKeys((prev) => {
           const next = new Set(prev)
           next.delete(item.key)
+          pendingKeysRef.current = next
+          if (next.size === 0 && deferredFreshRef.current) {
+            const deferred = deferredFreshRef.current
+            deferredFreshRef.current = null
+            const merged = new Map(deferred.map((row) => [row.name.toLowerCase(), row]))
+            for (const row of rowsRef.current) merged.set(row.name.toLowerCase(), row)
+            setRows([...merged.values()])
+          }
           return next
         })
       }
@@ -378,7 +408,7 @@ export function PhytochemicalBrowser({
               <button
                 type="button"
                 className="text-emerald-600 dark:text-emerald-400 font-semibold hover:underline cursor-pointer disabled:opacity-40"
-                disabled={loading || batchBusy || visible.every((item) => byName.has(item.name))}
+                disabled={batchBusy || visible.every((item) => byName.has(item.name))}
                 onClick={() => void selectAllVisible()}
               >
                 {batchBusy ? "Processing..." : `Select All ${filter !== "all" || query ? `(${visible.length})` : ""}`}
@@ -387,7 +417,7 @@ export function PhytochemicalBrowser({
               <button
                 type="button"
                 className="text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 font-medium cursor-pointer disabled:opacity-40"
-                disabled={loading || batchBusy || selectedCount === 0}
+                disabled={batchBusy || selectedCount === 0}
                 onClick={() => void clearAllSelected()}
               >
                 Clear All
@@ -423,7 +453,7 @@ export function PhytochemicalBrowser({
                   checked={checked}
                   viewing={current}
                   busy={isBusy}
-                  disabled={loading}
+                  disabled={false}
                   onOpen={open}
                   onToggle={toggle}
                 />
@@ -477,7 +507,7 @@ export function PhytochemicalBrowser({
                 type="button"
                 className="phyto-select"
                 data-on={byName.has(viewing.name) ? "true" : "false"}
-                disabled={loading || pendingKeys.has(viewing.key)}
+                disabled={pendingKeys.has(viewing.key)}
                 onClick={() => void toggle(viewing)}
               >
                 {byName.has(viewing.name) ? (
@@ -602,7 +632,7 @@ export function PhytochemicalBrowser({
           <ArrowLeft size={15} aria-hidden />
           Back
         </Link>
-        <button type="button" className="phyto-continue" disabled={selectedCount < 1 || loading} onClick={handleContinue}>
+        <button type="button" className="phyto-continue" disabled={selectedCount < 1} onClick={handleContinue}>
           Continue to Target Proteins
           <ArrowRight size={15} aria-hidden />
         </button>

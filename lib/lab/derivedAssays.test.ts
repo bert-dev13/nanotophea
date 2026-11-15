@@ -101,13 +101,13 @@ describe("laboratory section progress", () => {
         datasets: [{ assayType: "dpph" }, { assayType: "ldh" }],
         stored: { mtt: false, ros: false, bax: false, hippo_yap: false },
       }),
-      { endpoints: 6, tested: 2, required: 6, recorded: 6 },
+      { endpoints: 6, tested: 2, required: 6, recorded: 2, resolved: 6 },
     )
     assert.deepEqual(
       laboratoryProgress({
         datasets: [{ assayType: "dpph" }],
       }),
-      { endpoints: 6, tested: 1, required: 6, recorded: 1 },
+      { endpoints: 6, tested: 1, required: 6, recorded: 1, resolved: 1 },
     )
   })
 

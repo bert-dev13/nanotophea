@@ -18,8 +18,26 @@ describe("docking pair status", () => {
     assert.equal(dockingPairStatus({ completed: false, skipped: true, profileReady: false }), "SKIPPED")
     assert.equal(dockingPairStatus({ completed: true, skipped: false, profileReady: true }), "COMPLETED")
     assert.equal(
+      dockingPairStatus({ completed: false, skipped: false, profileReady: true, jobStatus: "waiting" }),
+      "QUEUED",
+    )
+    assert.equal(
+      dockingPairStatus({ completed: false, skipped: false, profileReady: true, jobStatus: "preparing" }),
+      "PREPARING",
+    )
+    assert.equal(
       dockingPairStatus({ completed: false, skipped: false, profileReady: true, jobStatus: "running" }),
       "RUNNING",
+    )
+    assert.equal(
+      dockingPairStatus({
+        completed: false,
+        skipped: false,
+        profileReady: true,
+        jobStatus: "running",
+        jobStage: "Processing results",
+      }),
+      "PROCESSING",
     )
     assert.equal(
       dockingPairStatus({ completed: false, skipped: false, profileReady: true, jobStatus: "failed" }),

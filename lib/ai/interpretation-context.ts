@@ -21,14 +21,12 @@ import { hardcodedAdmeAssessment, PROTOTYPE_ADME_PROVIDER } from "@/lib/adme/ass
 import { isPrototypeAdmeRun, latestScreeningRun, screenedCompoundIds } from "@/lib/adme/service"
 import { ADME_PROVIDER_NAME } from "@/lib/adme/types"
 import { presentAdmeGroups } from "@/lib/insilico/admeAssessment"
-import { screenLipinski } from "@/lib/insilico/lipinski"
 import { CHARACTERIZATION_ASSAYS, getLabAssayConfig } from "@/lib/lab/labAssayConfig"
 import { sanitizedPredictionLines } from "@/lib/predictions/displaySanitization"
 import type { PredictionRun } from "@/lib/domain/models"
 import { endpointCoverageStatus, PREDICTION_LAB_ENDPOINTS } from "@/lib/lab/sections"
 import type { AdmetRun, LabReplicate } from "@/lib/domain/models"
 import { LabReplicateSchema } from "@/lib/domain/models"
-import { getPubChemCompound } from "@/lib/scientific/pubchem"
 import { dockingSystemLabels, isCompleteDockingProfile, profileSpecForProtein } from "@/lib/docking/profiles"
 import { computeExperimentalStatistics } from "@/lib/statistics/runAnalysis"
 import type { InterpretationEvidenceSummary } from "@/lib/ai/types"
@@ -159,24 +157,12 @@ export async function buildInterpretationStudyContext(studyId: string): Promise<
     const name = text(compound.name) || "Unnamed compound"
     const cid = finite(compound.pubchemCid)
     lines.push(cid == null ? `${name}: no PubChem CID stored` : `${name}: PubChem CID ${cid}`)
-    if (cid != null) {
-      try {
-        const pubchem = await getPubChemCompound(cid)
-        const bits = [
-          pubchem.molecularWeight != null ? `molecular weight ${pubchem.molecularWeight} g/mol` : "",
-          pubchem.xLogP != null ? `XLogP ${pubchem.xLogP}` : "",
-          pubchem.hBondDonors != null ? `H-bond donors ${pubchem.hBondDonors}` : "",
-          pubchem.hBondAcceptors != null ? `H-bond acceptors ${pubchem.hBondAcceptors}` : "",
-          pubchem.tpsa != null ? `TPSA ${pubchem.tpsa}` : "",
-          pubchem.rotatableBonds != null ? `rotatable bonds ${pubchem.rotatableBonds}` : "",
-        ].filter(Boolean)
-        lines.push(bits.length ? `PubChem REFERENCE: ${bits.join("; ")}` : "PubChem properties were not present in the retrieved record.")
-        const likeness = screenLipinski(pubchem)
-        lines.push(`Lipinski RULE-BASED: ${likeness.overallLabel}`)
-      } catch {
-        lines.push("PubChem properties could not be retrieved for this compound.")
-      }
-    }
+    // Use study-stored properties only — never block interpretation on live PubChem fetches.
+    const storedBits = [
+      finite(compound.molecularWeight) != null ? `molecular weight ${compound.molecularWeight} g/mol` : "",
+      text(compound.formula) ? `formula ${text(compound.formula)}` : "",
+    ].filter(Boolean)
+    if (storedBits.length) lines.push(`Stored compound properties: ${storedBits.join("; ")}`)
     const hardcoded = hardcodedAdmeAssessment({
       compoundId: text(compound.id),
       ...(cid != null ? { pubchemCid: cid } : {}),
@@ -186,13 +172,13 @@ export async function buildInterpretationStudyContext(studyId: string): Promise<
       return [row as unknown as AdmetRun]
     }), text(compound.id))
     const descriptors = hardcoded?.descriptors ?? (saved && isPrototypeAdmeRun(saved) ? saved.descriptors : undefined)
-    if (!descriptors) {
-      lines.push("ADME assessment: not available for this compound.")
-    } else {
+    if (descriptors) {
       const fields = presentAdmeGroups({ descriptors }).flatMap((group) => group.fields.map((field) => `${field.label} ${field.value}`))
       lines.push(fields.length
         ? `ADME assessment: ${fields.join("; ")}.`
         : "ADME assessment: no values stored.")
+    } else {
+      lines.push("ADME assessment: not available for this compound.")
     }
   }
 

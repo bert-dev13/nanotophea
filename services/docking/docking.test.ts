@@ -58,19 +58,21 @@ describe("docking pipeline regression suite", () => {
     assert.equal(runsCount, 2)
   })
 
-  it("recovers stale running jobs with DOCKING_INTERRUPTED error", () => {
+  it("returns orphaned running jobs to waiting for automatic resume", () => {
     const staleJob = {
       id: "compA__prot1",
-      status: "running",
-      error: null,
+      status: "running" as const,
+      error: null as string | null,
     }
     const isActivelyProcessing = false
-    const reconciled = isActivelyProcessing
-      ? staleJob
-      : { ...staleJob, status: "failed", error: "Docking interrupted. Retry." }
+    const heartbeatStale = true
+    const reconciled =
+      isActivelyProcessing || !heartbeatStale
+        ? staleJob
+        : { ...staleJob, status: "waiting" as const, error: null, stage: null }
 
-    assert.equal(reconciled.status, "failed")
-    assert.equal(reconciled.error, "Docking interrupted. Retry.")
+    assert.equal(reconciled.status, "waiting")
+    assert.equal(reconciled.error, null)
   })
 
   it("handles partial failure during Run All Ready without stopping the entire batch", async () => {

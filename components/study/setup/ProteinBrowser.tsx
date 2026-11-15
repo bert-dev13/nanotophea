@@ -11,8 +11,14 @@ import type { Protein } from "@/lib/domain/models"
 import { toUserFacingError } from "@/lib/errors/userFacing"
 import { DeferredProteinViewer } from "@/components/study/DeferredMolecularViewer"
 import { createProtein, deleteProtein, listProteins } from "@/lib/repositories/researchDataRepository"
-import { getCachedProteins, invalidateStudyCatalog } from "@/lib/workflow/studyCatalogCache"
+import { getCachedProteins, invalidateStudyCatalog, peekCachedProteins } from "@/lib/workflow/studyCatalogCache"
 import { useRcsbStructure } from "@/lib/scientific/client"
+import { prefetchPdbText } from "@/lib/scientific/pdbClientCache"
+
+function structureIdFor(item: CatalogProtein): string | undefined {
+  if (item.key === "lats1") return "LATS1_AF"
+  return item.pdbId || undefined
+}
 
 const FILTERS: Array<{ id: "all" | ProteinGroup; label: string }> = [
   { id: "all", label: "All" },
@@ -51,9 +57,15 @@ export function ProteinBrowser({
   const handleContinue = onContinueAction ?? (() => {})
   const { user } = useAuth()
   const { activeStudy, updateActiveStudy } = useStudy()
-  const [rows, setRows] = useState<Protein[]>([])
-  const [loading, setLoading] = useState(true)
+  const studyId = activeStudy?.id ?? null
+  const [rows, setRows] = useState<Protein[]>(() =>
+    studyId ? peekCachedProteins<Protein[]>(studyId) ?? [] : [],
+  )
+  // Catalog is static — never block check/uncheck while study selections hydrate.
+  const [hydrating, setHydrating] = useState(() => !(studyId && peekCachedProteins(studyId)))
   const [pendingKeys, setPendingKeys] = useState<Set<string>>(new Set())
+  const pendingKeysRef = useRef(pendingKeys)
+  pendingKeysRef.current = pendingKeys
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("all")
@@ -63,12 +75,15 @@ export function ProteinBrowser({
   const [confirmLeave, setConfirmLeave] = useState(false)
   const [savingAck, setSavingAck] = useState(false)
   const changeDebounceTimer = useRef<NodeJS.Timeout | null>(null)
+  const rowsRef = useRef(rows)
+  rowsRef.current = rows
+  const deferredFreshRef = useRef<Protein[] | null>(null)
 
   const triggerDebouncedChanged = useCallback(() => {
     if (changeDebounceTimer.current) clearTimeout(changeDebounceTimer.current)
     changeDebounceTimer.current = setTimeout(() => {
       handleChanged()
-    }, 300)
+    }, 450)
   }, [handleChanged])
 
   useEffect(() => {
@@ -77,26 +92,40 @@ export function ProteinBrowser({
     }
   }, [])
 
-  const studyId = activeStudy?.id ?? null
   const activeStudyRef = useRef(activeStudy)
   activeStudyRef.current = activeStudy
+
+  const applyRowsIfIdle = useCallback((fresh: Protein[]) => {
+    if (pendingKeysRef.current.size > 0) {
+      deferredFreshRef.current = fresh
+      return
+    }
+    deferredFreshRef.current = null
+    setRows(fresh)
+  }, [])
 
   const load = useCallback(async () => {
     const study = activeStudyRef.current
     if (!study) {
-      setLoading(false)
+      setHydrating(false)
       return
     }
-    setLoading(true)
+    const peeked = peekCachedProteins<Protein[]>(study.id)
+    if (peeked) {
+      applyRowsIfIdle(peeked)
+      setHydrating(false)
+    } else {
+      setHydrating(true)
+    }
     setError(null)
     try {
-      setRows(await getCachedProteins(study.id, () => listProteins(study.id)))
+      applyRowsIfIdle(await getCachedProteins(study.id, () => listProteins(study.id)))
     } catch (e) {
       setError(toUserFacingError(e, "Could not load target proteins"))
     } finally {
-      setLoading(false)
+      setHydrating(false)
     }
-  }, [studyId])
+  }, [studyId, applyRowsIfIdle])
 
   useEffect(() => {
     void load()
@@ -118,15 +147,42 @@ export function ProteinBrowser({
   }, [filter, query])
 
   const viewing = CATALOG_PROTEINS.find((item) => item.key === viewKey) ?? visible[0] ?? CATALOG_PROTEINS[0]
-  const record = useRcsbStructure(viewing?.pdbId)
-  const selectedItems = CATALOG_PROTEINS.filter((item) => byName.has(item.name))
+  const viewingStructureId = viewing ? structureIdFor(viewing) : undefined
+  // Skip RCSB metadata for AlphaFold / missing IDs (avoids failed 4-char PDB lookups).
+  const record = useRcsbStructure(
+    viewing?.key === "lats1" || !viewing?.pdbId ? undefined : viewing.pdbId,
+  )
+  const selectedItems = useMemo(
+    () => CATALOG_PROTEINS.filter((item) => byName.has(item.name)),
+    [byName],
+  )
   const selectedCount = selectedItems.length
-  const selectedReports = selectedItems.map((item) => ({
-    item,
-    report: dockingProfileReport({ pdbId: item.pdbId, uniprotIds: item.uniprotIds, name: item.name, targetId: item.key }),
-  }))
-  const readySelected = selectedReports.filter((row) => row.report.ready)
-  const setupSelected = selectedReports.filter((row) => !row.report.ready)
+  const selectedReports = useMemo(
+    () =>
+      selectedItems.map((item) => ({
+        item,
+        report: dockingProfileReport({
+          pdbId: item.pdbId,
+          uniprotIds: item.uniprotIds,
+          name: item.name,
+          targetId: item.key,
+        }),
+      })),
+    [selectedItems],
+  )
+  const readySelected = useMemo(
+    () => selectedReports.filter((row) => row.report.ready),
+    [selectedReports],
+  )
+  const setupSelected = useMemo(
+    () => selectedReports.filter((row) => !row.report.ready),
+    [selectedReports],
+  )
+
+  // Prefetch the first visible structure so the 3D pane can paint ASAP.
+  useEffect(() => {
+    prefetchPdbText(viewingStructureId)
+  }, [viewingStructureId])
   const collapsed = selectedCount > 4 && !showSelected
 
   const requestContinue = () => {
@@ -163,12 +219,14 @@ export function ProteinBrowser({
   const toggle = useCallback(
     async (item: CatalogProtein) => {
       if (!activeStudy || !user) return
-      const matches = rows.filter(
+      if (pendingKeys.has(item.key)) return
+      const currentRows = rowsRef.current
+      const matches = currentRows.filter(
         (r) =>
           r.name.toLowerCase() === item.name.toLowerCase() ||
           (item.pdbId && r.pdbId?.toUpperCase() === item.pdbId.toUpperCase())
       )
-      const prevRows = rows
+      const prevRows = currentRows
       setError(null)
       setPendingKeys((prev) => {
         const next = new Set(prev)
@@ -176,7 +234,7 @@ export function ProteinBrowser({
         return next
       })
 
-      // Instant optimistic update
+      // Instant optimistic update — UI responds before MySQL round-trip.
       if (matches.length > 0) {
         setRows((prev) =>
           prev.filter(
@@ -206,9 +264,9 @@ export function ProteinBrowser({
 
       try {
         if (matches.length > 0) {
-          for (const existing of matches) {
-            await deleteProtein(activeStudy.id, existing.id, { id: user.uid })
-          }
+          await Promise.all(
+            matches.map((existing) => deleteProtein(activeStudy.id, existing.id, { id: user.uid })),
+          )
         } else {
           const created = await createProtein(activeStudy.id, { id: user.uid }, catalogProteinInput(item))
           setRows((prev) =>
@@ -230,11 +288,19 @@ export function ProteinBrowser({
         setPendingKeys((prev) => {
           const next = new Set(prev)
           next.delete(item.key)
+          pendingKeysRef.current = next
+          if (next.size === 0 && deferredFreshRef.current) {
+            const deferred = deferredFreshRef.current
+            deferredFreshRef.current = null
+            const merged = new Map(deferred.map((row) => [row.name.toLowerCase(), row]))
+            for (const row of rowsRef.current) merged.set(row.name.toLowerCase(), row)
+            setRows([...merged.values()])
+          }
           return next
         })
       }
     },
-    [activeStudy, user, rows, triggerDebouncedChanged]
+    [activeStudy, user, pendingKeys, triggerDebouncedChanged]
   )
 
   const [batchBusy, setBatchBusy] = useState(false)
@@ -327,6 +393,7 @@ export function ProteinBrowser({
                 <span key={selectedCount}>{selectedCount}</span>
                 <small>selected</small>
               </p>
+              {hydrating ? <span className="text-[11px] text-[var(--muted-foreground)]">Syncing…</span> : null}
               {selectedCount > 0 ? (
                 <>
                   <span data-ready="true">✓ {readySelected.length} docking ready</span>
@@ -349,7 +416,7 @@ export function ProteinBrowser({
               <button
                 type="button"
                 className="text-emerald-600 dark:text-emerald-400 font-semibold hover:underline cursor-pointer disabled:opacity-40"
-                disabled={loading || batchBusy || visible.every((item) => byName.has(item.name))}
+                disabled={batchBusy || visible.every((item) => byName.has(item.name))}
                 onClick={() => void selectAllVisible()}
               >
                 {batchBusy ? "Processing..." : `Select All ${filter !== "all" || query ? `(${visible.length})` : ""}`}
@@ -358,7 +425,7 @@ export function ProteinBrowser({
               <button
                 type="button"
                 className="text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 font-medium cursor-pointer disabled:opacity-40"
-                disabled={loading || batchBusy || selectedCount === 0}
+                disabled={batchBusy || selectedCount === 0}
                 onClick={() => void clearAllSelected()}
               >
                 Clear All
@@ -392,7 +459,7 @@ export function ProteinBrowser({
                   checked={checked}
                   viewing={current}
                   busy={isBusy}
-                  disabled={loading}
+                  disabled={false}
                   onOpen={open}
                   onToggle={toggle}
                 />
@@ -427,7 +494,7 @@ export function ProteinBrowser({
         </aside>
 
         {viewing ? (
-          <article className="phyto-detail" key={viewing.key}>
+          <article className="phyto-detail">
             <button type="button" className="phyto-mobile-back" onClick={() => setMobilePane("library")}>
               <ArrowLeft size={14} aria-hidden />
               Library
@@ -444,7 +511,7 @@ export function ProteinBrowser({
                 type="button"
                 className="phyto-select"
                 data-on={byName.has(viewing.name) ? "true" : "false"}
-                disabled={loading || pendingKeys.has(viewing.key)}
+                disabled={pendingKeys.has(viewing.key)}
                 onClick={() => void toggle(viewing)}
               >
                 {byName.has(viewing.name) ? <><Check size={14} aria-hidden />Selected</> : <><Plus size={14} aria-hidden />Select for Study</>}
@@ -466,10 +533,13 @@ export function ProteinBrowser({
             <div className="phyto-overview">
               <section className="phyto-stage">
                 <h3>3D protein structure</h3>
-                {viewing.key === "lats1" ? (
-                  <DeferredProteinViewer key="LATS1_AF" pdbId="LATS1_AF" name={viewing.name} height={320} quiet />
-                ) : viewing.pdbId ? (
-                  <DeferredProteinViewer key={viewing.pdbId} pdbId={viewing.pdbId} name={viewing.name} height={320} quiet />
+                {viewingStructureId ? (
+                  <DeferredProteinViewer
+                    pdbId={viewingStructureId}
+                    name={viewing.name}
+                    height={320}
+                    quiet
+                  />
                 ) : (
                   <p className="phyto-missing">This library record has no PDB ID.</p>
                 )}
@@ -559,7 +629,13 @@ export function ProteinBrowser({
           <ArrowLeft size={15} aria-hidden />
           Back
         </button>
-        <button type="button" className="phyto-continue" disabled={selectedCount < 1 || loading || savingAck} onClick={requestContinue}>
+        <button
+          type="button"
+          className="phyto-continue"
+          disabled={selectedCount < 1 || savingAck}
+          onClick={requestContinue}
+          title="Continue to optional cell line selection"
+        >
           Continue to Cell Lines
           <ArrowRight size={15} aria-hidden />
         </button>
@@ -737,6 +813,8 @@ const ProteinRow = React.memo(function ProteinRow({
       data-viewing={viewing ? "true" : "false"}
       data-selected={checked ? "true" : "false"}
       data-tone={item.group}
+      onMouseEnter={() => prefetchPdbText(structureIdFor(item))}
+      onFocusCapture={() => prefetchPdbText(structureIdFor(item))}
     >
       <button type="button" className="phyto-row" onClick={() => onOpen(item)}>
         <span className="phyto-row-mark" aria-hidden />

@@ -28,6 +28,7 @@ import { useStudy } from "@/components/providers/StudyProvider"
 import { EvidenceBadge } from "@/components/ui/EvidenceBadge"
 import { predictionEvidenceBadgeType } from "@/components/study/PredictionEvidenceClassification"
 import { DeferredCompoundViewer } from "@/components/study/DeferredMolecularViewer"
+import { MolecularViewerLoading } from "@/components/study/MolecularViewerLoading"
 import type {
   AdmetRun,
   CellLineRecord,
@@ -1069,46 +1070,32 @@ export function BiologicalPredictionsWorkspace({
       {pendingConfirmJobs
         ? createPortal(
             <div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="exploratory-sim-title"
-              className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+              className="nano-modal-back"
+              role="presentation"
+              style={{ zIndex: 9999 }}
+              onMouseDown={(event) => {
+                if (event.target === event.currentTarget) setPendingConfirmJobs(null)
+              }}
             >
               <div
-                className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm"
-                onClick={() => setPendingConfirmJobs(null)}
-                aria-hidden="true"
-              />
-              <div
-                className="relative z-10 w-[calc(100%-24px)] sm:w-full max-w-lg rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-2xl"
-                style={{ color: "#0f172a" }}
-                onClick={(event) => event.stopPropagation()}
+                className="nano-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="exploratory-sim-title"
               >
-                <p
-                  id="exploratory-sim-title"
+                <h2 id="exploratory-sim-title">
+                  Run {pendingConfirmJobs.length} simulation
+                  {pendingConfirmJobs.length === 1 ? "" : "s"}?
+                </h2>
+                <ul
                   style={{
-                    margin: 0,
-                    fontSize: "11px",
-                    letterSpacing: "0.08em",
-                    textTransform: "uppercase",
-                    color: "#c2410c",
-                    fontWeight: 700,
+                    margin: "0.65rem 0 0",
+                    paddingLeft: "1.1rem",
+                    fontSize: "13px",
+                    lineHeight: 1.55,
+                    color: "var(--muted-foreground)",
                   }}
                 >
-                  Exploratory simulation — not a validated prediction
-                </p>
-                <h3 style={{ margin: "0.45rem 0 0.55rem", fontSize: "1.05rem" }}>
-                  Run {pendingConfirmJobs.length === 1 ? "this" : `${pendingConfirmJobs.length}`} exploratory
-                  simulation
-                  {pendingConfirmJobs.length === 1 ? "" : "s"}?
-                </h3>
-                <p style={{ margin: 0, fontSize: "13px", lineHeight: 1.5, color: "#475569" }}>
-                  No validated computational model is registered for these endpoints. Results will be stored as{" "}
-                  <strong>SIMULATION</strong> from identity-based demonstration curves. They are not experimental
-                  measurements, not Trolox TEAC, not fitted IC50 values, not absorbance/OD, and not flow-cytometry
-                  populations. Hippo–YAP may use docking only as a labeled pathway proxy.
-                </p>
-                <ul style={{ margin: "0.75rem 0 0", paddingLeft: "1.1rem", fontSize: "12px", color: "#64748b" }}>
                   {pendingConfirmJobs.slice(0, 6).map((job) => (
                     <li key={job.key}>{predictionJobLabel(job.endpoint, job.subject)}</li>
                   ))}
@@ -1116,7 +1103,7 @@ export function BiologicalPredictionsWorkspace({
                     <li>…and {pendingConfirmJobs.length - 6} more</li>
                   ) : null}
                 </ul>
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem", marginTop: "1rem" }}>
+                <div className="nano-modal-form" style={{ gridTemplateColumns: "1fr 1fr" }}>
                   <button type="button" className="phyto-back" onClick={() => setPendingConfirmJobs(null)}>
                     Cancel
                   </button>
@@ -1129,7 +1116,7 @@ export function BiologicalPredictionsWorkspace({
                       void runJobs(jobs)
                     }}
                   >
-                    I understand — run exploratory simulation
+                    Run
                   </button>
                 </div>
               </div>
@@ -1512,7 +1499,7 @@ function SubjectPrediction({
         <section className="phyto-block" style={{ marginTop: "1rem" }}>
           <h3>Molecular Structure</h3>
           <p className="phyto-caption">
-            Auto-loads when visible for CID {compound.pubchemCid}. 2D depiction first; 3D when a PubChem conformer exists.
+            Auto-loads when visible for CID {compound.pubchemCid}. Opens in 3D; use the 2D tab for a separate 2D depiction.
           </p>
           <DeferredCompoundViewer
             key={compound.pubchemCid}
@@ -1523,9 +1510,15 @@ function SubjectPrediction({
           />
         </section>
       ) : compound ? (
-        <p className="phyto-missing" style={{ marginTop: "0.85rem" }}>
-          Molecular structure unavailable — no PubChem CID for {compound.name || subject.compoundName}.
-        </p>
+        <div style={{ marginTop: "0.85rem" }}>
+          <MolecularViewerLoading
+            phase="empty"
+            kind="structure"
+            height={180}
+            message="No molecular structure available."
+            detail={`No PubChem CID for ${compound.name || subject.compoundName}.`}
+          />
+        </div>
       ) : null}
 
       {/* Live Simulation Progress (if running) matching adme-progress */}

@@ -338,7 +338,26 @@ export function mapDockingPair(row: any): DockingPair {
   })
 }
 
-export function mapDockingRun(row: any): DockingRun {
+/**
+ * List/summary mapper: when modes JSON was omitted, synthesize placeholder modes from
+ * modes_count + stored affinity so DockingRunSchema still validates. Detail views must
+ * call getDockingRun for real mode/RMSD/interaction payloads — never treat placeholders as Vina output.
+ */
+export function mapDockingRunListRow(row: any, includeModesPayload = false): DockingRun {
+  const affinity =
+    row.best_binding_affinity_kcal_mol == null ? Number.NaN : Number(row.best_binding_affinity_kcal_mol)
+  const parsedModes = includeModesPayload ? parseJson(row.modes, []) : []
+  const modesCount = Number(row.modes_count) || (Array.isArray(parsedModes) ? parsedModes.length : 0)
+  const modes =
+    Array.isArray(parsedModes) && parsedModes.length > 0
+      ? parsedModes
+      : Number.isFinite(affinity) && modesCount > 0
+        ? Array.from({ length: modesCount }, (_, index) => ({
+            mode: index + 1,
+            affinityKcalMol: affinity,
+          }))
+        : []
+
   return DockingRunSchema.parse({
     id: row.id,
     studyId: row.study_id,
@@ -354,10 +373,10 @@ export function mapDockingRun(row: any): DockingRun {
     numModes: row.num_modes ?? undefined,
     energyRange: row.energy_range ?? undefined,
     searchBox: parseOptionalJson(row.search_box),
-    modes: parseJson(row.modes, []),
+    modes,
     bestBindingAffinityKcalMol: row.best_binding_affinity_kcal_mol,
     selectedMode: row.selected_mode ?? undefined,
-    interactions: parseJson(row.interactions, []),
+    interactions: includeModesPayload ? parseJson(row.interactions, []) : [],
     interactingResidues: row.interacting_residues ?? undefined,
     interactionNotes: row.interaction_notes ?? undefined,
     sourceFileName: row.source_file_name ?? undefined,
@@ -393,6 +412,18 @@ export function mapDockingRun(row: any): DockingRun {
     createdBy: row.created_by,
     updatedBy: row.updated_by,
   })
+}
+
+export function mapDockingRun(row: any): DockingRun {
+  const modes = parseJson(row.modes, [])
+  return mapDockingRunListRow(
+    {
+      ...row,
+      modes,
+      modes_count: row.modes_count ?? (Array.isArray(modes) ? modes.length : 0),
+    },
+    true,
+  )
 }
 
 export function mapPredictionRun(row: any): PredictionRun {

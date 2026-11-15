@@ -21,6 +21,7 @@ export async function POST(request: Request) {
     compoundId?: string
     proteinId?: string
     scope?: string
+    force?: boolean
   } | null
   if (!body?.studyId) return NextResponse.json({ error: "Study is required." }, { status: 400 })
   try {
@@ -30,16 +31,26 @@ export async function POST(request: Request) {
         ? [{ compoundId: body.compoundId, proteinId: body.proteinId }]
         : []
     if (!pairs.length) return NextResponse.json({ error: "No docking pair was selected." }, { status: 400 })
-    const jobs = []
     const rejected: string[] = []
-    for (const pair of pairs) {
-      try {
-        jobs.push(await enqueueDocking({ studyId: body.studyId, actorId: actor, ...pair }))
-      } catch (error) {
-        if (error instanceof DockingRejected) rejected.push(error.message)
-        else throw error
-      }
-    }
+    const settled = await Promise.all(
+      pairs.map(async (pair) => {
+        try {
+          return await enqueueDocking({
+            studyId: body.studyId!,
+            actorId: actor,
+            force: Boolean(body.force),
+            ...pair,
+          })
+        } catch (error) {
+          if (error instanceof DockingRejected) {
+            rejected.push(error.message)
+            return null
+          }
+          throw error
+        }
+      }),
+    )
+    const jobs = settled.filter((job): job is NonNullable<typeof job> => job != null)
     if (!jobs.length && rejected.length) {
       return NextResponse.json({ error: rejected[0], jobs: [] }, { status: 409 })
     }
@@ -56,19 +67,27 @@ async function actorId(request: Request): Promise<string | null> {
 }
 
 async function unfinishedPairs(studyId: string): Promise<Array<{ compoundId: string; proteinId: string }>> {
-  const [compounds, proteins, runs] = await Promise.all([
-    query<any>("SELECT * FROM phytochemicals WHERE study_id = ?", [studyId]),
-    query<any>("SELECT * FROM target_proteins WHERE study_id = ?", [studyId]),
-    query<any>("SELECT * FROM docking_runs WHERE study_id = ?", [studyId]),
+  const [compounds, proteins, runs, skipped] = await Promise.all([
+    query<any>("SELECT id FROM phytochemicals WHERE study_id = ?", [studyId]),
+    query<any>("SELECT id, pdb_id, uniprot_ids FROM target_proteins WHERE study_id = ?", [studyId]),
+    query<any>(
+      `SELECT compound_id, protein_id, best_binding_affinity_kcal_mol,
+              COALESCE(JSON_LENGTH(modes), 0) AS modes_count
+       FROM docking_runs WHERE study_id = ?`,
+      [studyId],
+    ),
+    query<any>(`SELECT compound_id, protein_id FROM docking_pairs WHERE study_id = ? AND status = 'SKIPPED'`, [studyId]),
   ])
   const done = new Set(
-    runs
-      .filter((r) => {
-        if (r.status === "SKIPPED") return true
-        const modes = typeof r.modes === "string" ? JSON.parse(r.modes) : r.modes
-        return Array.isArray(modes) && modes.length > 0 && Number.isFinite(r.best_binding_affinity_kcal_mol)
-      })
-      .map((r) => `${r.compound_id}__${r.protein_id}`),
+    [
+      ...runs
+        .filter(
+          (r) =>
+            Number(r.modes_count) > 0 && Number.isFinite(Number(r.best_binding_affinity_kcal_mol)),
+        )
+        .map((r) => `${r.compound_id}__${r.protein_id}`),
+      ...skipped.map((r) => `${r.compound_id}__${r.protein_id}`),
+    ],
   )
   const pairs: Array<{ compoundId: string; proteinId: string }> = []
   for (const compound of compounds) {

@@ -51,7 +51,7 @@ function clearActiveStudyStorage() {
 async function resolveMembership(
   study: Study,
   profileId: string,
-  profile: { id: string; email: string; displayName: string }
+  profile: { id: string; email: string; displayName: string },
 ): Promise<StudyMember | null> {
   try {
     const existing = await getStudyMember(study.id, profileId)
@@ -90,7 +90,10 @@ export function StudyProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null)
   const initialLoadedRef = useRef(false)
   const activeStudyIdRef = useRef<string | null>(null)
+  const membershipStudyIdRef = useRef<string | null>(null)
+  const studiesRef = useRef<Study[]>([])
   activeStudyIdRef.current = activeStudy?.id ?? null
+  studiesRef.current = studies
 
   const refreshStudies = useCallback(async () => {
     if (authLoading) return
@@ -98,6 +101,7 @@ export function StudyProvider({ children }: { children: ReactNode }) {
       setStudies([])
       setActiveStudy(null)
       setMembership(null)
+      membershipStudyIdRef.current = null
       clearActiveStudyStorage()
       setLoading(false)
       return
@@ -108,26 +112,46 @@ export function StudyProvider({ children }: { children: ReactNode }) {
     setError(null)
     try {
       const refreshed = await listStudiesForUser(user.uid)
+      // Paint the hub list immediately; membership resolves after.
       setStudies(refreshed)
+      setLoading(false)
       initialLoadedRef.current = true
 
       const currentId = activeStudyIdRef.current
       const savedId =
         typeof window !== "undefined" ? localStorage.getItem(ACTIVE_STUDY_KEY) : null
       const targetId = currentId ?? savedId
+      // Prefer saved/current study; otherwise soft-select the most recently updated
+      // (list is ordered by updated_at DESC) so the sidebar has context without navigation.
       const preferred = targetId
-        ? refreshed.find((s) => s.id === targetId) || null
-        : !initialLoadedRef.current
-        ? refreshed[0] || null
-        : null
-      setActiveStudy(preferred)
+        ? refreshed.find((s) => s.id === targetId) || refreshed[0] || null
+        : refreshed[0] || null
+
+      // Keep the same object identity when the preferred study is unchanged.
+      setActiveStudy((prev) => {
+        if (preferred && prev?.id === preferred.id && prev.updatedAt === preferred.updatedAt) {
+          return prev
+        }
+        return preferred
+      })
+      activeStudyIdRef.current = preferred?.id ?? null
+
       if (preferred) {
         localStorage.setItem(ACTIVE_STUDY_KEY, preferred.id)
-        setMembership(await resolveMembership(preferred, profile.id, profile))
-        setError(null)
+        if (membershipStudyIdRef.current === preferred.id) {
+          setError(null)
+          return
+        }
+        const nextMembership = await resolveMembership(preferred, profile.id, profile)
+        if (activeStudyIdRef.current === preferred.id) {
+          setMembership(nextMembership)
+          membershipStudyIdRef.current = preferred.id
+          setError(null)
+        }
       } else {
         clearActiveStudyStorage()
         setMembership(null)
+        membershipStudyIdRef.current = null
       }
     } catch (e) {
       setError(toUserFacingError(e, "Failed to load studies"))
@@ -144,20 +168,41 @@ export function StudyProvider({ children }: { children: ReactNode }) {
     async (studyId: string) => {
       if (!user || !profile) return
       setError(null)
+
+      // Already selected with membership — no network, no state churn.
+      if (activeStudyIdRef.current === studyId && membershipStudyIdRef.current === studyId) {
+        return
+      }
+
+      const found = studiesRef.current.find((s) => s.id === studyId) || null
+
+      // Synchronous selection so navigation can proceed immediately.
+      setActiveStudy(found)
+      activeStudyIdRef.current = found?.id ?? null
+
+      if (!found) {
+        setMembership(null)
+        membershipStudyIdRef.current = null
+        return
+      }
+
+      localStorage.setItem(ACTIVE_STUDY_KEY, found.id)
+
+      if (membershipStudyIdRef.current === found.id) {
+        return
+      }
+
       try {
-        const found = studies.find((s) => s.id === studyId) || null
-        setActiveStudy(found)
-        if (found) {
-          localStorage.setItem(ACTIVE_STUDY_KEY, found.id)
-          setMembership(await resolveMembership(found, profile.id, profile))
-        } else {
-          setMembership(null)
+        const nextMembership = await resolveMembership(found, profile.id, profile)
+        if (activeStudyIdRef.current === found.id) {
+          setMembership(nextMembership)
+          membershipStudyIdRef.current = found.id
         }
       } catch (e) {
         setError(toUserFacingError(e, "Failed to select study"))
       }
     },
-    [studies, user, profile]
+    [user, profile],
   )
 
   const createNewStudy = useCallback(
@@ -169,7 +214,10 @@ export function StudyProvider({ children }: { children: ReactNode }) {
         await refreshStudies()
         localStorage.setItem(ACTIVE_STUDY_KEY, study.id)
         setActiveStudy(study)
-        setMembership(await getStudyMember(study.id, profile.id))
+        activeStudyIdRef.current = study.id
+        const member = await getStudyMember(study.id, profile.id)
+        setMembership(member)
+        membershipStudyIdRef.current = study.id
         return study
       } catch (e) {
         const msg = toUserFacingError(e, "Failed to create study")
@@ -177,7 +225,7 @@ export function StudyProvider({ children }: { children: ReactNode }) {
         throw new Error(msg)
       }
     },
-    [profile, refreshStudies]
+    [profile, refreshStudies],
   )
 
   const updateActiveStudy = useCallback(
@@ -194,7 +242,7 @@ export function StudyProvider({ children }: { children: ReactNode }) {
         throw new Error(msg)
       }
     },
-    [user, activeStudy]
+    [user, activeStudy],
   )
 
   const deleteStudyById = useCallback(
@@ -212,9 +260,9 @@ export function StudyProvider({ children }: { children: ReactNode }) {
           throw new Error(data?.error || "Unable to delete this investigation. Please try again.")
         }
 
-        // If the deleted study was active, clear active state immediately
         if (activeStudyIdRef.current === studyId || activeStudy?.id === studyId) {
           activeStudyIdRef.current = null
+          membershipStudyIdRef.current = null
           setActiveStudy(null)
           setMembership(null)
           clearActiveStudyStorage()
@@ -227,7 +275,7 @@ export function StudyProvider({ children }: { children: ReactNode }) {
         throw new Error(msg)
       }
     },
-    [profile, activeStudy]
+    [profile, activeStudy],
   )
 
   const value = useMemo(
@@ -255,7 +303,7 @@ export function StudyProvider({ children }: { children: ReactNode }) {
       createNewStudy,
       updateActiveStudy,
       deleteStudyById,
-    ]
+    ],
   )
 
   return <StudyContext.Provider value={value}>{children}</StudyContext.Provider>

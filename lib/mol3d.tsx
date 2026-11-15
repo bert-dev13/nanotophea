@@ -1,9 +1,11 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef, useCallback } from "react"
 import { ExternalLink } from "lucide-react"
+import { MolecularViewerLoading } from "@/components/study/MolecularViewerLoading"
 import { useTheme } from "@/components/theme/ThemeProvider"
-import { loadPubChemImageUrl, loadPubChemStructure } from "@/lib/scientific/pubchemClientCache"
+import { loadPubChemStructure } from "@/lib/scientific/pubchemClientCache"
+import { loadPdbText, peekPdbText } from "@/lib/scientific/pdbClientCache"
 import { CompoundStructure2D, PubChemImage } from "@/lib/mol2d"
 
 export { CompoundStructure2D }
@@ -101,22 +103,97 @@ async function fetchSDF(cid: number): Promise<{ sdf: string; conformer: "3d" | "
   return loadPubChemStructure(cid)
 }
 
-async function fetchPDB(pdbId: string): Promise<string> {
-  const r = await fetch(`/api/scientific/rcsb/${encodeURIComponent(pdbId)}/structure`)
-  if (!r.ok) throw new Error("unavailable")
-  const pdb = await r.text()
-  if (!pdb.includes("ATOM") && !pdb.includes("HETATM")) throw new Error("unavailable")
-  return pdb
+async function fetchPDB(pdbId: string, chains?: string[] | null): Promise<string> {
+  return loadPdbText(pdbId, chains)
+}
+
+/** Persistent iframe shell — 3Dmol loads once; models swap via postMessage. */
+function buildProteinShellHTML(bg: string, accentColor: string): string {
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:${bg};overflow:hidden}
+  canvas{display:block}
+  #load{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;
+        justify-content:center;gap:10px;color:#546e8a;font:12px/1.5 system-ui,sans-serif;
+        pointer-events:none;z-index:9}
+  .ring{width:28px;height:28px;border-radius:50%;border:3px solid #dde5ef;
+        border-top-color:${accentColor};animation:sp 0.7s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+</style>
+<script>window.OffscreenCanvas=undefined;</script>
+<script src="https://3dmol.org/build/3Dmol-min.js"></script>
+</head>
+<body>
+<div id="v" style="width:100vw;height:100vh;position:relative;"></div>
+<div id="load"><div class="ring"></div>Loading structure…</div>
+<script>
+(function(){
+  var viewer=null;
+  var spinSpeed=0;
+  function ensureViewer(){
+    if(viewer) return viewer;
+    viewer=$3Dmol.createViewer(document.getElementById('v'),{
+      backgroundColor:'${bg}',antialias:true
+    });
+    return viewer;
+  }
+  function showLoad(on){
+    document.getElementById('load').style.display=on?'flex':'none';
+  }
+  function loadPdb(data, spin, overlay){
+    showLoad(true);
+    var v=ensureViewer();
+    try{ v.spin(false); }catch(e){}
+    v.clear();
+    v.addModel(data,'pdb');
+    v.setStyle({},{ cartoon:{ color:'spectrum' } });
+    v.setStyle({hetflag:true},{ stick:{ radius:0.12, colorscheme:'Jmol' }, sphere:{ scale:0.22, colorscheme:'Jmol' } });
+    if(overlay && overlay.chain){
+      v.setStyle({chain:overlay.chain},{stick:{radius:0.18,colorscheme:'greenCarbon'}});
+    }
+    if(overlay && overlay.box && overlay.box.length===6){
+      var b=overlay.box;
+      v.addBox({center:{x:b[0],y:b[1],z:b[2]},dimensions:{w:b[3],h:b[4],d:b[5]},color:'#c2410c',opacity:0.25});
+    }
+    v.zoomTo();
+    spinSpeed=spin||0;
+    if(spinSpeed) v.spin('y', spinSpeed);
+    v.render();
+    showLoad(false);
+    parent.postMessage({type:'hepatotea-mol-ready'},'*');
+  }
+  window.addEventListener('message', function(e){
+    if(!e.data) return;
+    if(e.data.type==='hepatotea-load-pdb'){
+      loadPdb(e.data.pdb, e.data.spinSpeed||0, e.data.overlay||null);
+    }
+    if(e.data.type==='hepatotea-reset-view' && viewer){
+      viewer.zoomTo();
+      viewer.render();
+    }
+  });
+  parent.postMessage({type:'hepatotea-mol-iframe-ready'},'*');
+})();
+</script>
+</body>
+</html>`
 }
 
 // ── Fallback static image (PubChem PNG) ───────────────────────────────────────
 
 function StructureUnavailable({ onRetry }: { onRetry: () => void }) {
   return (
-    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-4 text-center">
-      <p className="text-xs" style={{ color: "#3d5166" }}>Scientific data temporarily unavailable.</p>
-      <button type="button" className="phyto-retry" onClick={onRetry}>Retry</button>
-    </div>
+    <MolecularViewerLoading
+      phase="error"
+      kind="protein"
+      fill
+      message="Scientific data temporarily unavailable."
+      onRetry={onRetry}
+    />
   )
 }
 
@@ -155,7 +232,6 @@ export function CompoundViewer3D({
   height = 320,
   color = "#00d4aa",
   quiet = false,
-  prefer2dWhileLoading = false,
 }: {
   cid: number
   name: string
@@ -163,44 +239,55 @@ export function CompoundViewer3D({
   color?: string
   /** Research-setup viewer: no spin, no live badge. */
   quiet?: boolean
-  /** Show PubChem 2D depiction while the 3D SDF is retrieving. */
-  prefer2dWhileLoading?: boolean
 }) {
   const [mode, setMode] = useState<"3d" | "2d">("3d")
   const [conformer, setConformer] = useState<"3d" | "2d" | null>(null)
   const [srcdoc, setSrcdoc] = useState<string | null>(null)
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading")
+  const [status, setStatus] = useState<"loading" | "preparing" | "ready" | "error">("loading")
+  const [errorDetail, setErrorDetail] = useState<string | null>(null)
   const [viewKey, setViewKey] = useState(0)
+  // Keep 2D fetch isolated — never mount PubChemImage inside the 3D panel.
+  const [twoDMounted, setTwoDMounted] = useState(false)
 
   useEffect(() => {
     let cancelled = false
     setStatus("loading")
     setSrcdoc(null)
     setConformer(null)
-    // Warm 2D cache immediately so the depiction can paint without waiting on SDF.
-    void loadPubChemImageUrl(cid).catch(() => undefined)
+    setErrorDetail(null)
     fetchSDF(cid)
       .then((result) => {
         if (cancelled) return
         setConformer(result.conformer)
-        if (result.conformer === "2d") setMode("2d")
+        // PubChem may only have a 2D record — stay on the 3D panel with an error,
+        // do not auto-switch to or embed a 2D image here.
+        if (result.conformer === "2d") {
+          setSrcdoc(null)
+          setErrorDetail(`No PubChem 3D conformer for CID ${cid}. Use the 2D tab for a 2D depiction.`)
+          setStatus("error")
+          return
+        }
         const html = buildMolHTML(result.sdf, "sdf", "#070d18", "ballstick", quiet ? 0 : 1, color)
         setSrcdoc(html)
-        setStatus("ready")
+        setStatus("preparing")
       })
       .catch(() => {
         if (!cancelled) {
+          setErrorDetail(`Could not load 3D structure for ${name}.`)
           setStatus("error")
-          if (prefer2dWhileLoading) setMode("2d")
         }
       })
     return () => {
       cancelled = true
     }
-  }, [cid, color, quiet, viewKey, prefer2dWhileLoading])
+  }, [cid, color, quiet, viewKey, name])
+
+  useEffect(() => {
+    if (mode === "2d") setTwoDMounted(true)
+  }, [mode])
 
   const bodyH = height - 40
-  const show2dWhileLoading = prefer2dWhileLoading && status === "loading" && mode === "3d"
+  const retry3d = () => setViewKey((n) => n + 1)
 
   return (
     <div className={`relative overflow-hidden border flex flex-col ${quiet ? "rounded-md" : "rounded-2xl"}`}
@@ -224,7 +311,7 @@ export function CompoundViewer3D({
           {quiet && mode === "3d" && status === "ready" ? (
             <button
               type="button"
-              onClick={() => setViewKey((n) => n + 1)}
+              onClick={retry3d}
               className="text-[11px] font-medium px-2 py-1"
               style={{ color: "#546e8a" }}
             >
@@ -246,68 +333,48 @@ export function CompoundViewer3D({
         </a>
       </div>
 
-      {/* Body */}
+      {/* Body — 2D and 3D panels never share content */}
       <div className="flex-1 relative overflow-hidden" style={{ height: bodyH }}>
         {mode === "3d" ? (
           <>
-            {status === "loading" && (
-              show2dWhileLoading ? (
-                <div className="absolute inset-0">
-                  <PubChemImage cid={cid} height={bodyH} name={name} />
-                  <div className="absolute bottom-2 left-2 right-2 rounded-md border border-slate-700/60 bg-slate-950/80 px-2 py-1 text-[10px] text-slate-300">
-                    Loading 3D conformer…
-                  </div>
-                </div>
-              ) : quiet ? (
-                <div className="phyto-skel phyto-skel--stage" aria-hidden>
-                  <i /><i /><i />
-                </div>
-              ) : (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2"
-                style={{ background: "#f0faf7" }}>
-                <div className="w-8 h-8 rounded-full border-2 border-t-transparent animate-spin"
-                  style={{ borderColor: "#dde5ef", borderTopColor: color }} />
-                <span className="text-xs font-mono" style={{ color: "#546e8a" }}>
-                  Loading structure…
-                </span>
-              </div>
-              )
+            {(status === "loading" || status === "preparing") && (
+              <MolecularViewerLoading
+                phase={status === "preparing" ? "preparing" : "loading"}
+                kind="structure"
+                fill
+                message={status === "preparing" ? "Preparing 3D visualization…" : "Loading molecular structure…"}
+                detail={status === "preparing" ? "Initializing WebGL viewer…" : "Fetching PubChem 3D conformer…"}
+              />
             )}
             {status === "error" && (
-              quiet ? (
-                <div className="absolute inset-0 flex flex-col">
-                  <PubChemImage cid={cid} height={bodyH - 36} name={name} />
-                  <div className="flex items-center justify-between gap-2 px-3 py-2 text-[11px] text-slate-400 border-t border-slate-800">
-                    <span>3D structure unavailable for this CID.</span>
-                    <button type="button" className="phyto-retry" onClick={() => setViewKey((n) => n + 1)}>
-                      Retry
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <PubChemImage cid={cid} height={bodyH} name={name} />
-              )
+              <MolecularViewerLoading
+                phase="error"
+                kind="structure"
+                fill
+                message={errorDetail ?? `Could not load 3D structure for ${name}.`}
+                detail="3D view does not fall back to a 2D image. Switch to the 2D tab if you need a 2D depiction."
+                onRetry={retry3d}
+              />
             )}
-            {status === "ready" && srcdoc && conformer === "2d" && (
-              <div className="absolute inset-0 flex flex-col">
-                <PubChemImage cid={cid} height={bodyH - 28} name={name} />
-                <p className="px-3 py-1.5 text-[10px] text-amber-200/90 border-t border-amber-500/20 bg-amber-500/10">
-                  No PubChem 3D conformer for CID {cid}. Showing 2D depiction instead.
-                </p>
-              </div>
-            )}
-            {status === "ready" && srcdoc && conformer !== "2d" && (
+            {(status === "ready" || status === "preparing") && srcdoc && conformer === "3d" && (
               <iframe
                 srcDoc={srcdoc}
                 sandbox="allow-scripts"
-                style={{ width: "100%", height: "100%", border: "none", display: "block" }}
+                style={{
+                  width: "100%",
+                  height: "100%",
+                  border: "none",
+                  display: "block",
+                  opacity: status === "ready" ? 1 : 0,
+                }}
                 title={`${name} 3D model`}
+                onLoad={() => setStatus("ready")}
               />
             )}
           </>
-        ) : (
+        ) : twoDMounted ? (
           <PubChemImage cid={cid} height={bodyH} name={name} />
-        )}
+        ) : null}
       </div>
 
       {/* Footer */}
@@ -315,15 +382,15 @@ export function CompoundViewer3D({
         style={{ background: "#f4f7fcee", borderColor: "#dde5ef" }}>
         <span className="text-[10px] font-mono" style={{ color: "#546e8a" }}>
           PubChem CID {cid} ·{" "}
-          {conformer === "2d"
-            ? "2D only (no 3D conformer)"
-            : mode === "3d"
-              ? status === "loading"
-                ? "Loading 3D…"
-                : "3D conformer"
-              : "2D depiction"}
+          {mode === "2d"
+            ? "2D depiction"
+            : status === "loading" || status === "preparing"
+              ? "Loading 3D…"
+              : status === "error"
+                ? "3D unavailable"
+                : "3D conformer"}
         </span>
-        {mode === "3d" && status === "ready" && conformer !== "2d" && (
+        {mode === "3d" && status === "ready" && conformer === "3d" && (
           <span className="text-[10px] font-mono" style={{ color: "#8098b4" }}>
             Drag to rotate · Scroll to zoom
           </span>
@@ -387,6 +454,11 @@ export function DockingViewer3D({
     fetchSDF(cid)
       .then((result) => {
         if (cancelled) return
+        if (result.conformer === "2d") {
+          setCompoundSrcdoc(null)
+          setCompoundStatus("error")
+          return
+        }
         const html = buildMolHTML(result.sdf, "sdf", "#f0faf7", "ballstick", 1, compoundColor)
         setCompoundSrcdoc(html)
         setCompoundStatus("ready")
@@ -443,22 +515,27 @@ export function DockingViewer3D({
 
           <div className="flex-1 relative" style={{ background: "#eef4ff" }}>
             {proteinStatus === "loading" && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-                <div className="w-7 h-7 rounded-full border-2 border-t-transparent animate-spin"
-                  style={{ borderColor: "#dde5ef", borderTopColor: proteinColor }} />
-                <span className="text-xs font-mono" style={{ color: "#546e8a" }}>
-                  Loading PDB {pdbId}…
-                </span>
-              </div>
+              <MolecularViewerLoading
+                phase="loading"
+                kind="protein"
+                fill
+                message={`Loading PDB ${pdbId}…`}
+              />
             )}
             {proteinStatus === "error" && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-                <span className="text-xs" style={{ color: "#fb923c" }}>Could not load PDB</span>
-                <a href={`https://www.rcsb.org/structure/${pdbId}`} target="_blank" rel="noopener noreferrer"
-                  className="text-xs font-medium" style={{ color: "#4fc3f7" }}>
-                  View on RCSB ↗
-                </a>
-              </div>
+              <MolecularViewerLoading
+                phase="error"
+                kind="protein"
+                fill
+                message="Could not load protein structure."
+                detail={`PDB ${pdbId}`}
+                action={
+                  <a href={`https://www.rcsb.org/structure/${pdbId}`} target="_blank" rel="noopener noreferrer"
+                    className="text-xs font-medium" style={{ color: "#4fc3f7" }}>
+                    View on RCSB ↗
+                  </a>
+                }
+              />
             )}
             {proteinStatus === "ready" && proteinSrcdoc && (
               <iframe
@@ -505,16 +582,39 @@ export function DockingViewer3D({
             {compoundMode === "3d" ? (
               <>
                 {compoundStatus === "loading" && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-                    <div className="w-6 h-6 rounded-full border-2 border-t-transparent animate-spin"
-                      style={{ borderColor: "#dde5ef", borderTopColor: compoundColor }} />
-                    <span className="text-[10px] font-mono" style={{ color: "#546e8a" }}>
-                      Fetching SDF…
-                    </span>
-                  </div>
+                  <MolecularViewerLoading
+                    phase="loading"
+                    kind="structure"
+                    fill
+                    compact
+                    message="Loading molecular structure…"
+                    detail="Fetching SDF from PubChem…"
+                  />
                 )}
                 {compoundStatus === "error" && (
-                  <PubChemImage cid={cid} height={bodyH - 56} name={compoundName} />
+                  <MolecularViewerLoading
+                    phase="error"
+                    kind="structure"
+                    fill
+                    compact
+                    message={`Could not load 3D structure for ${compoundName}.`}
+                    detail="Switch to the 2D tab for a 2D depiction."
+                    onRetry={() => {
+                      setCompoundStatus("loading")
+                      setCompoundSrcdoc(null)
+                      void fetchSDF(cid)
+                        .then((result) => {
+                          if (result.conformer === "2d") {
+                            setCompoundStatus("error")
+                            return
+                          }
+                          const html = buildMolHTML(result.sdf, "sdf", "#f0faf7", "ballstick", 1, compoundColor)
+                          setCompoundSrcdoc(html)
+                          setCompoundStatus("ready")
+                        })
+                        .catch(() => setCompoundStatus("error"))
+                    }}
+                  />
                 )}
                 {compoundStatus === "ready" && compoundSrcdoc && (
                   <iframe
@@ -553,7 +653,9 @@ export function DockingViewer3D({
   )
 }
 
-/** Protein-only 3D viewer (REFERENCE visualization — not a docking result) */
+/** Protein-only 3D viewer (REFERENCE visualization — not a docking result).
+ *  Reuses one 3Dmol iframe; structure swaps via postMessage + client PDB cache.
+ */
 export function ProteinViewer3D({
   pdbId,
   name,
@@ -562,6 +664,7 @@ export function ProteinViewer3D({
   quiet = false,
   searchBox,
   highlightChain,
+  chains,
 }: {
   pdbId: string
   name: string
@@ -571,42 +674,122 @@ export function ProteinViewer3D({
   quiet?: boolean
   searchBox?: { centerX: number; centerY: number; centerZ: number; sizeX: number; sizeY: number; sizeZ: number } | null
   highlightChain?: string
+  /** Optional receptor chains — loads a much smaller assembly for docking (e.g. 4ZIE A, 3KYS TEAD). */
+  chains?: string[]
 }) {
   const { theme } = useTheme()
   const isLight = theme === "light"
   const molBg = isLight ? "#f8fafc" : "#070d18"
-  const [pdb, setPdb] = useState<string | null>(null)
-  const [srcdoc, setSrcdoc] = useState<string | null>(null)
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading")
-  const [viewKey, setViewKey] = useState(0)
+  const accent = quiet ? (isLight ? "#0f766e" : "#2dd4bf") : color
+  const [status, setStatus] = useState<"loading" | "preparing" | "ready" | "error">("loading")
+  const iframeRef = useRef<HTMLIFrameElement>(null)
+  const iframeReadyRef = useRef(false)
+  const pendingRef = useRef<{
+    pdb: string
+    spinSpeed: number
+    overlay: { chain?: string; box?: number[] } | null
+  } | null>(null)
+  const lastPdbIdRef = useRef(pdbId)
+  const chainKey = (chains ?? []).join(",")
+  // Keep one shell across theme tweaks when possible — remount only on first paint colors via ref.
+  const shellIdRef = useRef(`${molBg}|${accent}`)
+  if (!iframeRef.current) shellIdRef.current = `${molBg}|${accent}`
+  const shellId = shellIdRef.current
+
   const boxKey = searchBox
     ? [searchBox.centerX, searchBox.centerY, searchBox.centerZ, searchBox.sizeX, searchBox.sizeY, searchBox.sizeZ].join(",")
     : ""
 
+  const postLoad = useCallback(
+    (pdb: string) => {
+      const overlayPayload: { chain?: string; box?: number[] } = {}
+      if (highlightChain) overlayPayload.chain = highlightChain
+      if (searchBox) {
+        overlayPayload.box = [
+          searchBox.centerX,
+          searchBox.centerY,
+          searchBox.centerZ,
+          searchBox.sizeX,
+          searchBox.sizeY,
+          searchBox.sizeZ,
+        ]
+      }
+      const payload = {
+        pdb,
+        spinSpeed: quiet ? 0 : 0.5,
+        overlay: Object.keys(overlayPayload).length ? overlayPayload : null,
+      }
+      const win = iframeRef.current?.contentWindow
+      if (!win || !iframeReadyRef.current) {
+        pendingRef.current = payload
+        setStatus((current) => (current === "error" ? current : "preparing"))
+        return
+      }
+      setStatus((current) => (current === "error" ? current : "preparing"))
+      win.postMessage({ type: "hepatotea-load-pdb", ...payload }, "*")
+    },
+    [quiet, highlightChain, boxKey, searchBox],
+  )
+
+  const shellHtml = buildProteinShellHTML(molBg, accent)
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const type = event.data?.type
+      if (type === "hepatotea-mol-iframe-ready") {
+        iframeReadyRef.current = true
+        if (pendingRef.current) {
+          const pending = pendingRef.current
+          pendingRef.current = null
+          setStatus((current) => (current === "error" ? current : "preparing"))
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: "hepatotea-load-pdb", ...pending },
+            "*",
+          )
+        }
+      }
+      if (type === "hepatotea-mol-ready") {
+        setStatus("ready")
+      }
+    }
+    window.addEventListener("message", onMessage)
+    return () => window.removeEventListener("message", onMessage)
+  }, [])
+
   useEffect(() => {
     let cancelled = false
-    setStatus("loading")
-    setPdb(null)
-    fetchPDB(pdbId)
+    const requestKey = `${pdbId}|${chainKey}`
+    const cached = peekPdbText(pdbId, chains)
+    setStatus(cached ? "preparing" : "loading")
+    lastPdbIdRef.current = requestKey
+
+    const apply = (text: string) => {
+      if (cancelled || lastPdbIdRef.current !== requestKey) return
+      postLoad(text)
+    }
+
+    if (cached) apply(cached)
+
+    fetchPDB(pdbId, chains)
       .then((text) => {
-        if (!cancelled) setPdb(text)
+        if (cancelled || lastPdbIdRef.current !== requestKey) return
+        apply(text)
       })
       .catch(() => {
-        if (!cancelled) setStatus("error")
+        if (!cancelled && lastPdbIdRef.current === requestKey) setStatus("error")
       })
+
     return () => {
       cancelled = true
     }
-  }, [pdbId, viewKey])
+  }, [pdbId, chainKey, chains, postLoad])
 
-  useEffect(() => {
-    if (!pdb) return
-    setSrcdoc(buildMolHTML(pdb, "pdb", molBg, "cartoon", quiet ? 0 : 0.5, color, {
-      ...(searchBox ? { searchBox } : {}),
-      ...(highlightChain ? { chain: highlightChain } : {}),
-    }))
-    setStatus("ready")
-  }, [pdb, color, quiet, boxKey, highlightChain, molBg])
+  const rcsbHref =
+    pdbId === "LATS1_AF"
+      ? "https://alphafold.ebi.ac.uk/entry/O95835"
+      : `https://www.rcsb.org/structure/${pdbId}`
+
+  const label = pdbId === "LATS1_AF" ? "AlphaFold LATS1" : `PDB ${pdbId}`
 
   return (
     <div
@@ -618,54 +801,81 @@ export function ProteinViewer3D({
         style={{ borderColor: "var(--border)", background: "var(--surface-secondary)" }}
       >
         <span className="text-[11px] font-bold" style={{ color: quiet ? (isLight ? "#0f766e" : "#2dd4bf") : color }}>
-          PDB {pdbId}
+          {label}
         </span>
         <span className="flex items-center gap-2">
           {quiet && status === "ready" ? (
-            <button type="button" className="text-[11px] font-medium" style={{ color: "var(--muted-foreground)" }} onClick={() => setViewKey((n) => n + 1)}>
+            <button
+              type="button"
+              className="text-[11px] font-medium"
+              style={{ color: "var(--muted-foreground)" }}
+              onClick={() => {
+                iframeRef.current?.contentWindow?.postMessage({ type: "hepatotea-reset-view" }, "*")
+              }}
+            >
               Reset
             </button>
           ) : null}
           <a
-            href={`https://www.rcsb.org/structure/${pdbId}`}
+            href={rcsbHref}
             target="_blank"
             rel="noopener noreferrer"
             className="text-[11px] font-medium"
             style={{ color: "#0284c7" }}
           >
-            RCSB PDB ↗
+            {pdbId === "LATS1_AF" ? "AlphaFold ↗" : "RCSB PDB ↗"}
           </a>
         </span>
       </div>
       <div className="flex-1 relative">
-        {status === "loading" && (
-          quiet ? (
-            <div className="phyto-skel phyto-skel--stage" aria-hidden>
-              <i /><i /><i />
-            </div>
-          ) : (
-            <div className="absolute inset-0 flex items-center justify-center text-xs font-mono" style={{ color: "#546e8a" }}>
-              Loading structure…
-            </div>
-          )
+        {(status === "loading" || status === "preparing") && (
+          <MolecularViewerLoading
+            phase={status === "preparing" ? "preparing" : "loading"}
+            kind="protein"
+            fill
+            message={status === "preparing" ? "Preparing 3D visualization…" : "Loading protein structure…"}
+            detail={status === "preparing" ? `Rendering ${label}` : `Fetching ${label}`}
+          />
         )}
         {status === "error" && (
           quiet ? (
-            <StructureUnavailable onRetry={() => setViewKey((n) => n + 1)} />
+            <StructureUnavailable
+              onRetry={() => {
+                setStatus("loading")
+                void fetchPDB(pdbId, chains)
+                  .then((text) => postLoad(text))
+                  .catch(() => setStatus("error"))
+              }}
+            />
           ) : (
-            <div className="absolute inset-0 flex items-center justify-center text-xs font-mono" style={{ color: "#b45309" }}>
-              Could not load structure
-            </div>
+            <MolecularViewerLoading
+              phase="error"
+              kind="protein"
+              fill
+              message="Could not load protein structure."
+              detail={label}
+              onRetry={() => {
+                setStatus("loading")
+                void fetchPDB(pdbId, chains)
+                  .then((text) => postLoad(text))
+                  .catch(() => setStatus("error"))
+              }}
+            />
           )
         )}
-        {status === "ready" && srcdoc && (
-          <iframe
-            srcDoc={srcdoc}
-            sandbox="allow-scripts"
-            style={{ width: "100%", height: "100%", border: "none" }}
-            title={`${name} PDB ${pdbId}`}
-          />
-        )}
+        <iframe
+          key={shellId}
+          ref={iframeRef}
+          srcDoc={shellHtml}
+          sandbox="allow-scripts"
+          style={{
+            width: "100%",
+            height: "100%",
+            border: "none",
+            opacity: status === "ready" ? 1 : status === "error" ? 0 : 0.2,
+          }}
+          title={`${name} ${label}`}
+        />
       </div>
     </div>
   )
@@ -784,10 +994,15 @@ export function DockedPoseViewer({
 
   return (
     <div>
-      <div className="dock-pose" style={{ height }}>
-        {status === "loading" ? <div className="phyto-skel" /> : null}
+      <div className="dock-pose relative" style={{ height }}>
+        {status === "loading" ? (
+          <MolecularViewerLoading phase="loading" kind="pose" fill message="Loading docked pose…" />
+        ) : null}
+        {status === "error" ? (
+          <MolecularViewerLoading phase="error" kind="pose" fill message="Could not load this docked pose." />
+        ) : null}
         {status === "ready" && srcdoc ? (
-          <iframe srcDoc={srcdoc} sandbox="allow-scripts" title="Imported docking pose" />
+          <iframe srcDoc={srcdoc} sandbox="allow-scripts" title="Imported docking pose" style={{ width: "100%", height: "100%", border: "none" }} />
         ) : null}
       </div>
       {proteinMissing ? (

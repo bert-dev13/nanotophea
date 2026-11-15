@@ -20,6 +20,7 @@ export function Reveal({
       setShown(true)
       return
     }
+    // Reveal early so below-fold content is not held invisible while scrolling in.
     const observer = new IntersectionObserver(
       ([entry]) => {
         if (entry?.isIntersecting) {
@@ -27,7 +28,7 @@ export function Reveal({
           observer.disconnect()
         }
       },
-      { threshold: 0.16, rootMargin: "0px 0px -8% 0px" },
+      { threshold: 0.08, rootMargin: "120px 0px 0px 0px" },
     )
     observer.observe(node)
     return () => observer.disconnect()

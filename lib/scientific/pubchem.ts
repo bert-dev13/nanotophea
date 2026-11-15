@@ -311,15 +311,33 @@ export function assertCid(cid: number) {
 }
 
 async function pubchem(url: string, allowMissing = false): Promise<Response> {
-  const response = await fetch(url, {
-    headers: { Accept: "application/json, chemical/x-mdl-sdfile, image/png, */*", "User-Agent": "HEPATOTEA" },
-    signal: AbortSignal.timeout(20_000),
-  })
-  if (!response.ok) {
-    if (allowMissing) return response
-    throw new Error("PubChem request failed")
+  let lastError: Error | undefined
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        headers: { Accept: "application/json, chemical/x-mdl-sdfile, image/png, */*", "User-Agent": "HEPATOTEA" },
+        signal: AbortSignal.timeout(12_000),
+      })
+      if (response.ok) return response
+      if (allowMissing && (response.status === 404 || response.status === 400)) return response
+      // Rate-limited or transient — brief backoff, then retry.
+      if (response.status === 429 || response.status >= 500) {
+        lastError = new Error(`PubChem temporary error (${response.status})`)
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
+        continue
+      }
+      throw new Error("PubChem request failed")
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error("PubChem request failed")
+      if (attempt < 2 && /timeout|aborted|network|fetch/i.test(lastError.message)) {
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
+        continue
+      }
+      if (attempt === 2) break
+      throw lastError
+    }
   }
-  return response
+  throw lastError ?? new Error("PubChem request failed")
 }
 
 function readPropertyRow(payload: unknown): Record<string, unknown> | null {

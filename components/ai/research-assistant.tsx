@@ -10,12 +10,13 @@ import { getStep, stepIdFromPathname } from "@/lib/workflow/studyFlow"
 
 interface AssistantContextValue {
   draftInterpretation: () => Promise<AiInterpretationDraft | null>
-  requestInterpretation: () => Promise<{
+  requestInterpretation: (options?: { force?: boolean }) => Promise<{
     interpretation: StructuredInterpretation
     evidenceUsed: InterpretationEvidenceSummary
     generatedAt: string
     evidenceVersion: string
     interpretationId: string
+    cached?: boolean
   }>
 }
 
@@ -48,6 +49,7 @@ async function postAssistant(body: unknown, token?: string): Promise<{
   generatedAt?: string
   evidenceVersion?: string
   interpretationId?: string
+  cached?: boolean
   error?: string
 }> {
   const headers: Record<string, string> = { "Content-Type": "application/json" }
@@ -66,6 +68,7 @@ async function postAssistant(body: unknown, token?: string): Promise<{
     generatedAt?: string
     evidenceVersion?: string
     interpretationId?: string
+    cached?: boolean
     error?: string
   }
   if (!response.ok) throw new Error(payload.error || AI_UNAVAILABLE)
@@ -90,13 +93,14 @@ export function ResearchAssistantProvider({ children }: { children: ReactNode })
       if (!payload.draft) throw new Error("The draft could not be prepared from the recorded evidence. Nothing was saved.")
       return payload.draft
     },
-    requestInterpretation: async () => {
+    requestInterpretation: async (options) => {
       if (!user || !activeStudy) throw new Error("Sign in to use the research assistant.")
       const payload = await postAssistant({
         studyId: activeStudy.id,
         intent: "interpret",
         page,
         messages: [],
+        force: Boolean(options?.force),
       })
       if (!payload.interpretation || !payload.evidenceUsed || !payload.generatedAt || !payload.evidenceVersion || !payload.interpretationId) {
         throw new Error(AI_UNAVAILABLE)
@@ -107,6 +111,7 @@ export function ResearchAssistantProvider({ children }: { children: ReactNode })
         generatedAt: payload.generatedAt,
         evidenceVersion: payload.evidenceVersion,
         interpretationId: payload.interpretationId,
+        cached: payload.cached,
       }
     },
   }), [user, activeStudy, page])

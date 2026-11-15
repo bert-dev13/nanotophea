@@ -14,6 +14,15 @@ import {
   nanoparticleChoiceLabel,
   skippedNanoparticleSummary,
 } from "@/lib/setup/nanoparticleFormulationChoice"
+import { listCellLines, listCompounds, listProteins } from "@/lib/repositories/researchDataRepository"
+import {
+  getCachedCellLines,
+  getCachedCompounds,
+  getCachedProteins,
+  peekCachedCellLines,
+  peekCachedCompounds,
+  peekCachedProteins,
+} from "@/lib/workflow/studyCatalogCache"
 import type { StudyReadiness } from "@/lib/workflow/studyFlow"
 
 type CountKey = "compounds" | "proteins" | "cellLines" | "formulations"
@@ -50,7 +59,7 @@ const SECTIONS: SetupSection[] = [
     id: "cell-line",
     number: "03",
     label: "Cell lines",
-    hint: "Select experimental models",
+    hint: "Optional experimental models",
     countKey: "cellLines",
     icon: Microscope,
   },
@@ -112,9 +121,27 @@ export function ResearchSetup({
   useEffect(() => {
     setVisited((current) => (current[active.id] ? current : { ...current, [active.id]: true }))
   }, [active.id])
+
+  // Warm catalog caches as soon as Research Setup opens so checkboxes are interactive
+  // immediately when switching to Target proteins / Cell lines (no wait for first mount fetch).
+  useEffect(() => {
+    const studyId = activeStudy?.id
+    if (!studyId) return
+    if (!peekCachedCompounds(studyId)) {
+      void getCachedCompounds(studyId, () => listCompounds(studyId))
+    }
+    if (!peekCachedProteins(studyId)) {
+      void getCachedProteins(studyId, () => listProteins(studyId))
+    }
+    if (!peekCachedCellLines(studyId)) {
+      void getCachedCellLines(studyId, () => listCellLines(studyId))
+    }
+  }, [activeStudy?.id])
   const previous = activeIndex > 0 ? SECTIONS[activeIndex - 1] : null
   const next = activeIndex < SECTIONS.length - 1 ? SECTIONS[activeIndex + 1] : null
-  const requiredSections = SECTIONS.filter((section) => section.id !== "nanoparticle")
+  const requiredSections = SECTIONS.filter(
+    (section) => section.id !== "nanoparticle" && section.id !== "cell-line",
+  )
   const readyRequired = requiredSections.filter((section) => (readiness?.[section.countKey] ?? 0) > 0).length
   const nanoparticleStatus = nanoparticleChoiceFromStudy({
     formulationSummary: activeStudy?.formulationSummary,
@@ -129,16 +156,24 @@ export function ResearchSetup({
     if (checking || navBusy || !readiness || missing.length > 0 || Boolean(checkError)) return
     setNavBusy(true)
     try {
-      if (options?.markSkipped) {
-        await updateActiveStudy({ formulationSummary: skippedNanoparticleSummary() })
-        handleChanged()
-      } else if (options?.markConfigured || (readiness.formulations ?? 0) > 0) {
-        await updateActiveStudy({
-          formulationSummary: configuredNanoparticleSummary("Chitosan–TPP nanoparticle system"),
-        })
-        handleChanged()
-      }
+      // Navigate first — phytochemicals/proteins are already validated via `missing`.
+      // Persist optional nanoparticle choice in parallel so Skip does not wait on a full readiness reload.
       handleContinue()
+      const save =
+        options?.markSkipped
+          ? updateActiveStudy({ formulationSummary: skippedNanoparticleSummary() })
+          : options?.markConfigured || (readiness.formulations ?? 0) > 0
+            ? updateActiveStudy({
+                formulationSummary: configuredNanoparticleSummary("Chitosan–TPP nanoparticle system"),
+              })
+            : null
+      if (save) {
+        void save
+          .then(() => handleChanged())
+          .catch((reason) => {
+            console.warn("[setup] Could not persist nanoparticle choice before In-Silico:", reason)
+          })
+      }
     } finally {
       setNavBusy(false)
     }
@@ -187,7 +222,9 @@ export function ResearchSetup({
               const on =
                 section.id === "nanoparticle"
                   ? nanoparticleStatus !== "unresolved"
-                  : Boolean(readiness && readiness[section.countKey] > 0)
+                  : section.id === "cell-line"
+                    ? Boolean(readiness && readiness.cellLines > 0)
+                    : Boolean(readiness && readiness[section.countKey] > 0)
               return (
                 <li
                   key={section.id}
@@ -221,17 +258,14 @@ export function ResearchSetup({
               : count !== null && count > 0
           const selected = section.id === tab
           const Icon = section.icon
+          const optional = section.id === "nanoparticle" || section.id === "cell-line"
           const state =
-            section.id === "nanoparticle"
-              ? count === null
-                ? "pending"
-                : done
-                  ? "done"
-                  : "needed"
-              : count === null
-                ? "pending"
-                : done
-                  ? "done"
+            count === null
+              ? "pending"
+              : done
+                ? "done"
+                : optional
+                  ? "optional"
                   : "needed"
           return (
             <button
@@ -259,7 +293,11 @@ export function ResearchSetup({
                 <span className="nano-setup-num">{section.number}</span>
                 <span className="nano-setup-step-label">{section.label}</span>
                 <span className="nano-setup-step-hint">
-                  {section.id === "nanoparticle" ? "Optional Chitosan–TPP nanoparticle system" : section.hint}
+                  {section.id === "nanoparticle"
+                    ? "Optional Chitosan–TPP nanoparticle system"
+                    : section.id === "cell-line"
+                      ? "Optional — not required for In-Silico"
+                      : section.hint}
                 </span>
               </span>
               <span className="nano-setup-step-meta">
@@ -432,7 +470,10 @@ function SetupActions({
               </ul>
             </div>
           ) : readiness ? (
-            <p role="status">{statusNote ?? "Required setup records are ready. Nanoparticle formulation remains optional."}</p>
+            <p role="status">
+              {statusNote ??
+                "Required setup records are ready. Cell lines and nanoparticle formulation remain optional."}
+            </p>
           ) : null}
         </div>
       ) : (

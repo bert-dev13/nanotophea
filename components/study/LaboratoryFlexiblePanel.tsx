@@ -163,14 +163,18 @@ export function FlexibleLabDialog({
         </header>
         <form id="flex-lab-entry" className="dock-import-body" onSubmit={(event) => {
           event.preventDefault()
+          if (busy) return
           setBusy(true)
           setMessage(null)
           try {
             const input = buildFlexibleInput(endpoint, draft, compounds, cellLines, proteins)
-            void onSave(input).catch((error) => {
-              setMessage(toUserFacingError(error, "The laboratory results could not be saved."))
-              setBusy(false)
-            })
+            void onSave(input)
+              .catch((error) => {
+                setMessage(toUserFacingError(error, "The laboratory results could not be saved."))
+              })
+              .finally(() => {
+                setBusy(false)
+              })
           } catch (error) {
             setMessage(error instanceof Error ? error.message : "The laboratory results could not be saved.")
             setBusy(false)
@@ -178,11 +182,11 @@ export function FlexibleLabDialog({
         }}>
           <div className="dock-field-row">
             <label>Experiment date<input type="date" value={draft.date} onChange={set("date")} required /></label>
-            <label>Researcher / operator<input value={draft.operator} onChange={set("operator")} /></label>
+            <label>Sample / batch<input value={draft.batch} onChange={set("batch")} /></label>
           </div>
           <div className="dock-field-row">
-            <label>Sample / batch<input value={draft.batch} onChange={set("batch")} /></label>
             <label>Instrument<input value={draft.instrument} onChange={set("instrument")} /></label>
+            <span />
           </div>
           <div className="dock-field-row">
             <label>Method / protocol<input value={draft.method} onChange={set("method")} required /></label>
@@ -295,12 +299,18 @@ export function FlexibleLabDialog({
               <label>IC50 method<input value={draft.ic50Method} onChange={set("ic50Method")} placeholder="Method used outside HEPATOTEA" /></label>
             </>
           ) : null}
-          <label>Notes<textarea value={draft.notes} onChange={set("notes")} rows={2} /></label>
+          {busy ? (
+            <p className="lab-save-progress" role="status" aria-live="polite">
+              Saving result…
+            </p>
+          ) : null}
           {message ? <p role="alert">{message}</p> : null}
         </form>
         <div className="dock-import-actions">
           <button type="button" className="phyto-back" onClick={onClose} disabled={busy}>Cancel</button>
-          <button type="submit" form="flex-lab-entry" className="phyto-continue" disabled={busy}>{busy ? "Saving…" : "Save Laboratory Results"}</button>
+          <button type="submit" form="flex-lab-entry" className="phyto-continue" disabled={busy}>
+            {busy ? "Saving result…" : "Save Laboratory Results"}
+          </button>
         </div>
       </div>
     </div>,

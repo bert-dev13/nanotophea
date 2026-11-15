@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react"
 import type { UserProfile } from "@/lib/domain/models"
+import { writeUiAuthHint } from "@/lib/auth/uiHint"
 
 export interface AuthUser {
   uid: string
@@ -54,9 +55,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  // Initial session verification on mount
+  // Session check runs in parallel with public landing paint (Gate does not wait on /).
   useEffect(() => {
     let mounted = true
+    const controller = new AbortController()
 
     async function checkSession() {
       try {
@@ -64,10 +66,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           method: "GET",
           headers: { Accept: "application/json" },
           cache: "no-store",
+          signal: controller.signal,
         })
 
         if (!res.ok) {
           if (mounted) {
+            sessionTokenRef.current = ""
+            writeUiAuthHint(false)
             setUser(null)
             setProfile(null)
             setLoading(false)
@@ -79,28 +84,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (mounted) {
           if (data?.user) {
             sessionTokenRef.current = data.token || ""
+            writeUiAuthHint(true)
             setProfile(data.user)
             setUser(buildAuthUser(data.user, data.token || ""))
           } else {
             sessionTokenRef.current = ""
+            writeUiAuthHint(false)
             setUser(null)
             setProfile(null)
           }
           setLoading(false)
         }
       } catch (err) {
-        if (mounted) {
-          console.warn("[AuthProvider] Session verification error:", err)
-          setUser(null)
-          setProfile(null)
-          setLoading(false)
-        }
+        if (!mounted || (err instanceof DOMException && err.name === "AbortError")) return
+        console.warn("[AuthProvider] Session verification error:", err)
+        writeUiAuthHint(false)
+        setUser(null)
+        setProfile(null)
+        setLoading(false)
       }
     }
 
-    checkSession()
+    void checkSession()
     return () => {
       mounted = false
+      controller.abort()
     }
   }, [buildAuthUser])
 
@@ -119,9 +127,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const data = await res.json()
       if (data?.user) {
         sessionTokenRef.current = data.token || sessionTokenRef.current
+        writeUiAuthHint(true)
         setProfile(data.user)
         setUser(buildAuthUser(data.user, sessionTokenRef.current))
       } else {
+        writeUiAuthHint(false)
         setProfile(null)
         setUser(null)
       }
@@ -148,6 +158,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       if (data?.user) {
         sessionTokenRef.current = data.token || ""
+        writeUiAuthHint(true)
         setProfile(data.user)
         setUser(buildAuthUser(data.user, data.token || ""))
       }
@@ -169,6 +180,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Invalidate client side regardless
     } finally {
       sessionTokenRef.current = ""
+      writeUiAuthHint(false)
       setUser(null)
       setProfile(null)
       // Redirect to login / landing page

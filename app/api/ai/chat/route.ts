@@ -19,7 +19,7 @@ export async function POST(request: Request) {
 
   const parsed = parseChatRequest(await request.json().catch(() => null))
   if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 })
-  const { intent, page, messages } = parsed.data
+  const { intent, page, messages, force } = parsed.data
   const studyId = parsed.data.studyId
 
   try {
@@ -36,13 +36,14 @@ export async function POST(request: Request) {
     }
     if (intent === "interpret") {
       try {
-        const stored = await ensureResearchInterpretation(studyId!, uid)
+        const stored = await ensureResearchInterpretation(studyId!, uid, { force: Boolean(force) })
         return NextResponse.json({
           interpretation: stored.interpretation,
           evidenceUsed: stored.evidenceUsed,
           generatedAt: stored.generatedAt,
           evidenceVersion: stored.evidenceVersion,
           interpretationId: stored.id,
+          cached: stored.cached,
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : "unknown"

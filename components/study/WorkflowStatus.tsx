@@ -10,6 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react"
+import { usePathname } from "next/navigation"
 import { useAuth } from "@/components/providers/AuthProvider"
 import { useStudy } from "@/components/providers/StudyProvider"
 import { toUserFacingError } from "@/lib/errors/userFacing"
@@ -24,13 +25,30 @@ interface WorkflowStatusValue {
 
 const WorkflowStatusContext = createContext<WorkflowStatusValue | null>(null)
 
+/** Hub and marketing routes do not need the 14-query readiness fan-out. */
+function needsReadiness(pathname: string): boolean {
+  if (pathname === "/" || pathname === "") return false
+  if (pathname.startsWith("/study/")) return true
+  if (
+    pathname.startsWith("/research/") ||
+    pathname.startsWith("/insilico/") ||
+    pathname.startsWith("/lab/") ||
+    pathname.startsWith("/analysis/")
+  ) {
+    return true
+  }
+  return false
+}
+
 export function WorkflowStatusProvider({ children }: { children: ReactNode }) {
+  const pathname = usePathname()
   const { user, loading: authLoading } = useAuth()
   const { activeStudy, loading: studyLoading } = useStudy()
   const studyId = activeStudy?.id ?? null
   const studyStamp = `${activeStudy?.updatedAt ?? ""}|${activeStudy?.analysisFinalizedAt ?? ""}|${activeStudy?.status ?? ""}`
   const studyIdRef = useRef(studyId)
   studyIdRef.current = studyId
+  const readinessNeeded = needsReadiness(pathname)
   const [readiness, setReadiness] = useState<StudyReadiness | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -97,7 +115,7 @@ export function WorkflowStatusProvider({ children }: { children: ReactNode }) {
       inFlightRef.current = promise
       return promise
     },
-    [authLoading, studyLoading, user]
+    [authLoading, studyLoading, user],
   )
 
   useEffect(() => {
@@ -106,14 +124,19 @@ export function WorkflowStatusProvider({ children }: { children: ReactNode }) {
   }, [studyId])
 
   useEffect(() => {
+    if (!readinessNeeded) {
+      // Keep lastFetched cache so returning to a study workspace can coalesce, but
+      // do not spend pool capacity on the studies hub.
+      return
+    }
     if (!authLoading && !studyLoading && user && studyId) {
       void refresh()
     }
-  }, [refresh, studyId, authLoading, studyLoading, user, studyStamp])
+  }, [refresh, studyId, authLoading, studyLoading, user, studyStamp, readinessNeeded])
 
   const value = useMemo(
     () => ({ readiness, error, refresh }),
-    [readiness, error, refresh]
+    [readiness, error, refresh],
   )
 
   return (
