@@ -3,10 +3,11 @@
 import { useEffect, useRef, useState } from "react"
 import { ArrowDown, ArrowLeft, ArrowRight, Atom, BrainCircuit, Check, CheckCircle2, Cpu, Dna, FlaskConical, Loader2, Microscope, Scale, ScanSearch, Sparkles, SunMedium, TestTubes, Zap, type LucideIcon } from "lucide-react"
 import { AskAiLink } from "@/components/ai/ask-ai-link"
+import { CancerVsNormalComparisonSection } from "@/components/analysis/CancerVsNormalComparisonSection"
 import { EvidenceBadge } from "@/components/ui/EvidenceBadge"
 import type { ComparisonComputation } from "@/lib/comparison/runComparison"
 import type { StructuredInterpretation } from "@/lib/ai/interpretation-schema"
-import type { LabDataset, LabObservation, PredictionRun } from "@/lib/domain/models"
+import type { CellLineRecord, LabDataset, LabObservation, PredictionRun } from "@/lib/domain/models"
 import { deriveMttObservations, summarizeObservations } from "@/lib/lab/derivedAssays"
 import { PREDICTION_LAB_ENDPOINTS } from "@/lib/lab/sections"
 import { sanitizedPredictionSummary } from "@/lib/predictions/displaySanitization"
@@ -54,6 +55,7 @@ interface Stage6ReportProps {
   reviews: Stage6Review[]
   datasets: LabDataset[]
   predictions: PredictionRun[]
+  cellLines?: CellLineRecord[]
   docking: Stage6Docking[]
   literatureCount: number
   predictionCount: number
@@ -345,6 +347,7 @@ export function Stage6Report({
   reviews,
   datasets,
   predictions,
+  cellLines = [],
   docking,
   literatureCount,
   predictionCount,
@@ -518,6 +521,14 @@ export function Stage6Report({
           <p className="stage6-disclaimer">Docking affinities are computational predictions and do not constitute experimental binding evidence.</p>
         </div>
       </section>
+
+      {!loading ? (
+        <CancerVsNormalComparisonSection
+          cellLines={cellLines}
+          predictions={predictions}
+          datasets={datasets}
+        />
+      ) : null}
 
       <section className="stage6-ai" aria-labelledby="stage6-ai" aria-busy={aiStatus === "loading"}>
         <header className="stage6-ai-head">

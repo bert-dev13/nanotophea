@@ -18,9 +18,14 @@ const FILTERS: Array<{ id: "all" | "cancer" | "normal"; label: string }> = [
 
 const TYPE_LABEL = {
   cancer: "Cancer model",
-  normal: "Normal reference",
+  normal: "Normal liver model",
   other: "Experimental model",
 } as const
+
+function resolvePrimaryCellLine(rows: CellLineRecord[]): string {
+  const cancer = rows.find((row) => row.lineType === "cancer")
+  return cancer?.name ?? rows[0]?.name ?? ""
+}
 
 export function CellLineBrowser({
   onChangedAction,
@@ -205,7 +210,10 @@ export function CellLineBrowser({
           )
         }
         invalidateStudyCatalog(activeStudy.id)
-        await updateActiveStudy({ primaryCellLine: item.name })
+        const nextRows = existing
+          ? prevRows.filter((r) => r.name.toLowerCase() !== item.name.toLowerCase())
+          : [...prevRows, { ...item, id: "", studyId: activeStudy.id, referenceIds: [], isPrimaryExperimental: false, createdAt: "", updatedAt: "", createdBy: user.uid, updatedBy: user.uid, provenance: { evidenceClass: "REFERENCE" as const } }]
+        await updateActiveStudy({ primaryCellLine: resolvePrimaryCellLine(nextRows) })
         triggerDebouncedChanged()
       } catch (e) {
         setRows(prevRows)
@@ -281,7 +289,7 @@ export function CellLineBrowser({
       invalidateStudyCatalog(activeStudy.id)
       const fresh = await getCachedCellLines(activeStudy.id, () => listCellLines(activeStudy.id), { force: true })
       setRows(fresh)
-      if (fresh[0]) await updateActiveStudy({ primaryCellLine: fresh[0].name })
+      await updateActiveStudy({ primaryCellLine: resolvePrimaryCellLine(fresh) })
       triggerDebouncedChanged()
     } catch (e) {
       setRows(prevRows)
@@ -397,7 +405,14 @@ export function CellLineBrowser({
           {visible.length === 0 ? <p className="phyto-empty">No cell lines match that search.</p> : null}
           <div className="phyto-picked">
             <div className="phyto-picked-bar">
-              <p>Selected · {selectedCount}</p>
+              <p>
+                Selected · {selectedCount}
+                {selectedCount > 0 ? (
+                  <span className="ml-1.5 font-normal text-slate-500">
+                    ({selectedItems.filter((i) => i.lineType === "cancer").length} cancer · {selectedItems.filter((i) => i.lineType === "normal").length} normal)
+                  </span>
+                ) : null}
+              </p>
               {selectedCount > 4 ? (
                 <button type="button" onClick={() => setShowSelected((open) => !open)}>
                   {collapsed ? "View selected" : "Hide"}
@@ -472,12 +487,14 @@ export function CellLineBrowser({
               <li><span>Organism</span><strong>{viewing.organism ?? "—"}</strong></li>
               <li><span>Tissue</span><strong>{viewing.tissueOrigin ?? "—"}</strong></li>
               <li><span>Disease</span><strong>{viewing.diseaseContext ?? "—"}</strong></li>
+              <li><span>Category</span><strong>{viewing.lineType === "normal" ? "Normal" : viewing.lineType === "cancer" ? "Cancer" : "Other"}</strong></li>
             </ul>
             <section className="phyto-block">
               <h3>Cell line overview</h3>
               <dl className="phyto-facts">
                 <Fact label="Full name" value={viewing.fullName} />
-                <Fact label="Type" value={TYPE_LABEL[viewing.lineType]} />
+                <Fact label="Cell type" value={TYPE_LABEL[viewing.lineType]} />
+                <Fact label="Scientific source" value={viewing.source} />
                 <Fact label="p53 status" value={viewing.p53Status} />
                 <Fact label="HBV status" value={viewing.hbvStatus} />
                 <Fact label="Doubling" value={viewing.doublingTime} />
@@ -575,7 +592,18 @@ const CellLineRow = React.memo(function CellLineRow({
       <button type="button" className="phyto-row" onClick={() => onOpen(item)}>
         <span className="phyto-row-mark" aria-hidden />
         <span className="phyto-row-copy">
-          <span className="phyto-row-name">{item.name}</span>
+          <span className="phyto-row-name flex items-center gap-1.5">
+            <span>{item.name}</span>
+            <span
+              className={
+                item.lineType === "normal"
+                  ? "inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300"
+                  : "inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300"
+              }
+            >
+              {item.lineType === "normal" ? "Normal" : "Cancer"}
+            </span>
+          </span>
           <span className="phyto-row-sub">
             <span className="phyto-row-class">{item.diseaseContext}</span>
             {meta ? <span className="phyto-row-meta">{meta}</span> : null}

@@ -647,6 +647,14 @@ export async function createCellLine(
   actor: Actor,
   body: CreateBody<CellLineRecord>
 ): Promise<CellLineRecord> {
+  const existingRow = await queryOne(
+    `SELECT * FROM cell_lines WHERE study_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`,
+    [studyId, body.name.trim()]
+  )
+  if (existingRow) {
+    return mapCellLine(existingRow)
+  }
+
   const id = generateDocId()
   const now = new Date().toISOString()
   const { provenance: provPartial, ...rest } = body

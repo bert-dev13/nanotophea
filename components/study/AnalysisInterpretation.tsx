@@ -10,7 +10,7 @@ import { useWorkflowStatus } from "@/components/study/WorkflowStatus"
 import { EvidenceBadge } from "@/components/ui/EvidenceBadge"
 import type { StructuredInterpretation } from "@/lib/ai/interpretation-schema"
 import { computeComparison, type ComparisonComputation } from "@/lib/comparison/runComparison"
-import type { DockingRun, Interpretation, LabDataset, PredictionRun } from "@/lib/domain/models"
+import type { CellLineRecord, DockingRun, Interpretation, LabDataset, PredictionRun } from "@/lib/domain/models"
 import { sanitizedPredictionLines } from "@/lib/predictions/displaySanitization"
 import {
   CHARACTERIZATION_ASSAYS,
@@ -543,6 +543,7 @@ export function AnalysisInterpretation({
   const [characterization, setCharacterization] = useState<LabDataset[]>([])
   const [predictions, setPredictions] = useState<PredictionRun[]>([])
   const [labDatasets, setLabDatasets] = useState<LabDataset[]>([])
+  const [cellLineRecords, setCellLineRecords] = useState<CellLineRecord[]>([])
   const [docking, setDocking] = useState<Array<{ id: string; compound: string; target: string; affinity: number }>>([])
   const [interpretation, setInterpretation] = useState<Interpretation | null>(null)
   const [fields, setFields] = useState({ overall: "", relationship: "", limitations: "", conclusion: "" })
@@ -640,6 +641,7 @@ export function AnalysisInterpretation({
           return [{ id: run.id, compound: ligand, target, affinity: run.bestBindingAffinityKcalMol }]
         }))
         setLabEvidenceAt(datasets.map((row) => row.updatedAt).filter(Boolean).sort().at(-1) ?? "")
+        setCellLineRecords(cellLines)
         setSetupCounts({
           compounds: compounds.length,
           reviewed: screenedCompoundIds(compounds.map((row) => row.id), admetRuns).length,
@@ -653,7 +655,11 @@ export function AnalysisInterpretation({
 
         // Phase 3 — DPPH/LDH replicates + statistics (does not block the page shell).
         const dpphDataset = latestByUpdate(datasets.filter((row) => row.assayType === "dpph" && !isSyntheticDemo(row)))
-        const ldhDataset = latestByUpdate(datasets.filter((row) => row.assayType === "ldh" && !isSyntheticDemo(row)))
+        const cancerCellIds = new Set(cellLines.filter((c) => c.lineType === "cancer").map((c) => c.id))
+        const genuineLdh = datasets.filter((row) => row.assayType === "ldh" && !isSyntheticDemo(row))
+        const ldhDataset =
+          latestByUpdate(genuineLdh.filter((row) => !row.cellLineId || cancerCellIds.has(row.cellLineId))) ??
+          latestByUpdate(genuineLdh)
         const [dpphReplicates, ldhReplicates] = await Promise.all([
           dpphDataset ? listLabReplicates(study.id, dpphDataset.id).catch(() => []) : Promise.resolve([]),
           ldhDataset ? listLabReplicates(study.id, ldhDataset.id).catch(() => []) : Promise.resolve([]),
@@ -663,7 +669,12 @@ export function AnalysisInterpretation({
         const next: AssayReview[] = []
         for (const assay of ["dpph", "ldh"] as const) {
           const dataset = assay === "dpph" ? dpphDataset : ldhDataset
-          const prediction = latestByUpdate(predictionRows.filter((row) => (row.endpoint ?? row.module) === assay))
+          const assayPredictions = predictionRows.filter((row) => (row.endpoint ?? row.module) === assay)
+          // For cellular assays (LDH), never compare a dataset from one cell line against a prediction from a different cell line.
+          const prediction =
+            assay === "ldh" && dataset?.cellLineId
+              ? latestByUpdate(assayPredictions.filter((row) => row.cellLineId === dataset.cellLineId))
+              : latestByUpdate(assayPredictions)
           const replicates = assay === "dpph" ? dpphReplicates : ldhReplicates
           let stats: ExperimentalStatsComputation | null = null
           let comparison: ComparisonComputation | null = null
@@ -889,6 +900,7 @@ export function AnalysisInterpretation({
       reviews={reviews}
       datasets={labDatasets}
       predictions={predictions}
+      cellLines={cellLineRecords}
       docking={docking}
       literatureCount={setupCounts.literature}
       predictionCount={coverageRows.filter((row) => row.simulation).length}

@@ -377,6 +377,7 @@ export function BiologicalPredictionsWorkspace({
   const [selectedJobKey, setSelectedJobKey] = useState(String(predictionUi.selectedJobKey ?? ""))
   const [query, setQuery] = useState(String(predictionUi.query ?? ""))
   const [filter, setFilter] = useState<StatusFilterId>((predictionUi.filter as StatusFilterId) || "all")
+  const [cellLineFilter, setCellLineFilter] = useState<"all" | "cancer" | "normal">("all")
   const [mobilePane, setMobilePane] = useState<"library" | "detail">("library")
   const [runningKey, setRunningKey] = useState<string | null>(null)
   const [pendingConfirmJobs, setPendingConfirmJobs] = useState<BiologicalPredictionJob[] | null>(null)
@@ -434,9 +435,13 @@ export function BiologicalPredictionsWorkspace({
     () => ({
       compounds: compounds.map((row) => ({ id: row.id, name: row.name })),
       proteins: proteins.map((row) => ({ id: row.id, name: row.name, gene: row.gene, pathway: row.pathway })),
-      cellLines: cellLines.map((row) => ({ id: row.id, name: row.name })),
+      cellLines: cellLines.map((row) => ({ id: row.id, name: row.name, lineType: row.lineType })),
     }),
     [compounds, proteins, cellLines]
+  )
+  const hasMultipleCellModelCategories = useMemo(
+    () => cellLines.some((c) => c.lineType === "cancer") && cellLines.some((c) => c.lineType === "normal"),
+    [cellLines]
   )
 
   const allJobs = useMemo<BiologicalPredictionJob[]>(() => {
@@ -475,13 +480,15 @@ export function BiologicalPredictionsWorkspace({
 
   const visibleJobs = useMemo(() => {
     const jobsWithStatus = allJobs.map((j) => ({ ...j, status: getJobStatus(j) }))
-    return filterBiologicalPredictionJobs(jobsWithStatus, {
+    const filtered = filterBiologicalPredictionJobs(jobsWithStatus, {
       endpointFilter,
       statusFilter: filter,
       query,
       heroLabels: HERO,
     })
-  }, [allJobs, endpointFilter, filter, query, getJobStatus])
+    if (cellLineFilter === "all") return filtered
+    return filtered.filter((j) => j.subject.cellLineType === cellLineFilter)
+  }, [allJobs, endpointFilter, filter, cellLineFilter, query, getJobStatus])
 
   const selectedJob = useMemo(() => {
     if (selectedJobKey) {
@@ -852,6 +859,29 @@ export function BiologicalPredictionsWorkspace({
                 ))}
               </div>
 
+              {hasMultipleCellModelCategories ? (
+                <div className="phyto-filters" role="tablist" aria-label="Cell line category" style={{ marginTop: "0.35rem" }}>
+                  {(
+                    [
+                      { id: "all", label: "All Cell Models" },
+                      { id: "cancer", label: "Cancer Models" },
+                      { id: "normal", label: "Normal Models" },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={cellLineFilter === item.id}
+                      data-on={cellLineFilter === item.id ? "true" : "false"}
+                      onClick={() => setCellLineFilter(item.id)}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
               <ul className="phyto-rows">
                 {visibleJobs.map((job, index) => {
                   const status = getJobStatus(job)
@@ -878,7 +908,18 @@ export function BiologicalPredictionsWorkspace({
                       >
                         <span className="phyto-row-mark" aria-hidden />
                         <span className="phyto-row-copy">
-                          <span className="phyto-row-name">{job.subject.label}</span>
+                          <span className="phyto-row-name flex items-center gap-1.5 flex-wrap">
+                            <span>{job.subject.label}</span>
+                            {job.subject.cellLineType === "normal" ? (
+                              <span className="inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                                Normal
+                              </span>
+                            ) : job.subject.cellLineType === "cancer" ? (
+                              <span className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                                Cancer
+                              </span>
+                            ) : null}
+                          </span>
                           <span className="phyto-row-sub">
                             <span className="phyto-row-class">
                               {endpointPill} · {job.subject.cellLineName ?? job.subject.proteinName ?? HERO[job.endpoint]}
@@ -1487,7 +1528,18 @@ function SubjectPrediction({
         </li>
         <li>
           <span>Biological Context</span>
-          <strong>{subject.cellLineName ?? subject.proteinName ?? HERO[endpoint]}</strong>
+          <strong className="inline-flex items-center gap-1.5 flex-wrap">
+            <span>{subject.cellLineName ?? subject.proteinName ?? HERO[endpoint]}</span>
+            {subject.cellLineType === "normal" ? (
+              <span className="inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                Normal liver model
+              </span>
+            ) : subject.cellLineType === "cancer" ? (
+              <span className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                Cancer model
+              </span>
+            ) : null}
+          </strong>
         </li>
         <li>
           <span>Primary Result</span>

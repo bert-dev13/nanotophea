@@ -5,9 +5,66 @@ import {
   listDockingReadinessSummary,
   getDockingRun,
 } from "@/lib/repositories/scientificRunRepository"
-import { listStudiesForUser } from "@/lib/repositories/studyRepository"
+import { createStudy, listStudiesForUser } from "@/lib/repositories/studyRepository"
 import { loadStudyReadiness } from "@/lib/workflow/loadStudyReadiness"
-import { queryOne } from "@/lib/db/mysql"
+import { execute, queryOne } from "@/lib/db/mysql"
+import { setupDisposableTestDatabase, type DisposableTestDatabase } from "@/lib/db/testDatabase"
+
+let testDb: DisposableTestDatabase | null = null
+
+test.before(async () => {
+  testDb = await setupDisposableTestDatabase("perf")
+  const now = new Date().toISOString()
+  const study = await createStudy(
+    {
+      id: "perf-user-1",
+      email: "perf@test.local",
+      displayName: "Perf Tester",
+      role: "OWNER",
+      defaultRole: "OWNER",
+      photoURL: null,
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+    { title: "Performance Regression Study" },
+  )
+  const prov = JSON.stringify({ evidenceClass: "REFERENCE" })
+  await execute(
+    `INSERT INTO phytochemicals (id, study_id, name, provenance, created_at, updated_at, created_by, updated_by)
+     VALUES ('perf-comp-1', ?, 'Quercetin', ?, ?, ?, 'perf-user-1', 'perf-user-1')`,
+    [study.id, prov, now, now],
+  )
+  await execute(
+    `INSERT INTO target_proteins (id, study_id, name, pdb_id, provenance, created_at, updated_at, created_by, updated_by)
+     VALUES ('perf-prot-1', ?, 'YAP1', '3KYS', ?, ?, ?, 'perf-user-1', 'perf-user-1')`,
+    [study.id, prov, now, now],
+  )
+  await execute(
+    `INSERT INTO docking_pairs (id, study_id, compound_id, protein_id, status, provenance, created_at, updated_at, created_by, updated_by)
+     VALUES ('perf-pair-1', ?, 'perf-comp-1', 'perf-prot-1', 'COMPLETED', ?, ?, ?, 'perf-user-1', 'perf-user-1')`,
+    [study.id, prov, now, now],
+  )
+  await execute(
+    `INSERT INTO docking_runs (
+      id, study_id, pair_id, run_name, compound_id, protein_id, modes,
+      best_binding_affinity_kcal_mol, pose_model, interactions, status, execution_status,
+      provenance, created_at, updated_at, created_by, updated_by
+    ) VALUES (
+      'perf-run-1', ?, 'perf-pair-1', 'Quercetin x YAP1', 'perf-comp-1', 'perf-prot-1', ?,
+      -8.2, 'ATOM 1 C LIG A 1 0.0 0.0 0.0', ?, 'final', 'completed',
+      ?, ?, ?, 'perf-user-1', 'perf-user-1'
+    )`,
+    [
+      study.id,
+      JSON.stringify([{ mode: 1, affinityKcalMol: -8.2, rmsdLb: 0, rmsdUb: 0 }]),
+      JSON.stringify([{ interactionType: "Hydrogen Bond", residue: "GLN123", distanceAngstrom: 2.8 }]),
+      JSON.stringify({ evidenceClass: "PREDICTED" }),
+      now,
+      now,
+    ],
+  )
+})
 
 test("performance regression: listDockingOutcomes uses lightweight payload by default", async () => {
   const row = await queryOne<any>("SELECT study_id, id FROM docking_runs LIMIT 1")
@@ -75,6 +132,5 @@ test("performance regression: loadStudyReadiness executes all checks without err
 })
 
 test.after(async () => {
-  const { getPool } = await import("@/lib/db/mysql")
-  await getPool().end()
+  if (testDb) await testDb.teardown()
 })

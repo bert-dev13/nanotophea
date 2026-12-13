@@ -235,7 +235,8 @@ export function LaboratoryWorkspace({
   const [proteins, setProteins] = useState<Protein[]>([])
   const [cellLines, setCellLines] = useState<CellLineRecord[]>([])
   const [datasets, setDatasets] = useState<LabDataset[]>([])
-  const [replicates, setReplicates] = useState<Record<"dpph" | "ldh", LabReplicate[]>>({ dpph: [], ldh: [] })
+  const [replicatesByDataset, setReplicatesByDataset] = useState<Record<string, LabReplicate[]>>({})
+  const [selectedCellLineId, setSelectedCellLineId] = useState<string>("")
   const [predictions, setPredictions] = useState<PredictionRun[]>([])
   const [nanoparticle, setNanoparticle] = useState<NanoparticleFormulation | null>(null)
   const [sections, setSections] = useState<LaboratorySectionSelection | undefined>(activeStudy?.laboratorySections)
@@ -287,7 +288,7 @@ export function LaboratoryWorkspace({
       setDatasets([])
       setPredictions([])
       setNanoparticle(null)
-      setReplicates({ dpph: [], ldh: [] })
+      setReplicatesByDataset({})
       setSections(undefined)
       setLoading(false)
       setRefreshing(false)
@@ -314,21 +315,24 @@ export function LaboratoryWorkspace({
       ])
       if (generation !== loadGenerationRef.current) return
 
-      const dpphSet = latestDataset(datasetRows, "dpph")
-      const ldhSet = latestDataset(datasetRows, "ldh")
-      const [dpphReps, ldhReps] = await Promise.all([
-        dpphSet ? listLabReplicates(study.id, dpphSet.id) : Promise.resolve([]),
-        ldhSet ? listLabReplicates(study.id, ldhSet.id) : Promise.resolve([]),
-      ])
+      const assaySets = datasetRows.filter((row) => row.assayType === "dpph" || row.assayType === "ldh")
+      const repEntries = await Promise.all(
+        assaySets.map(async (ds) => [ds.id, await listLabReplicates(study.id, ds.id)] as const),
+      )
       if (generation !== loadGenerationRef.current) return
 
       setCompounds(compoundRows)
       setProteins(proteinRows)
       setCellLines(lineRows)
+      setSelectedCellLineId((current) => {
+        if (current && lineRows.some((l) => l.id === current)) return current
+        const preferred = lineRows.find((l) => l.lineType === "cancer") ?? lineRows[0]
+        return preferred?.id ?? ""
+      })
       setDatasets(datasetRows)
       setPredictions(predictionRows)
       setNanoparticle(nanoparticleRes)
-      setReplicates({ dpph: dpphReps, ldh: ldhReps })
+      setReplicatesByDataset(Object.fromEntries(repEntries))
       setSections(activeStudyRef.current?.laboratorySections ?? study.laboratorySections)
     } catch (e) {
       if (generation !== loadGenerationRef.current) return
@@ -435,7 +439,10 @@ export function LaboratoryWorkspace({
   /** Workflow progression: at least one experimental result — not all six endpoints. */
   const workflowComplete = coverage.tested >= 1
   const allEndpointsAddressed = coverage.resolved >= coverage.endpoints && coverage.endpoints > 0
-  const hepg2 = cellLines.find((line) => /hepg2/i.test(line.name))
+  const activeCellLine = useMemo(
+    () => cellLines.find((line) => line.id === selectedCellLineId) ?? cellLines.find((line) => line.lineType === "cancer") ?? cellLines[0],
+    [cellLines, selectedCellLineId],
+  )
   const names = compounds.map((row) => row.name).sort((a, b) => a.localeCompare(b))
 
   const saveCoverage = async (
@@ -497,9 +504,9 @@ export function LaboratoryWorkspace({
       return [...without, saved]
     })
     if (assayReplicates && (saved.assayType === "dpph" || saved.assayType === "ldh")) {
-      setReplicates((current) => ({
+      setReplicatesByDataset((current) => ({
         ...current,
-        [saved.assayType as "dpph" | "ldh"]: assayReplicates,
+        [saved.id]: assayReplicates,
       }))
     }
   }, [])
@@ -751,52 +758,160 @@ export function LaboratoryWorkspace({
                 <p className="dock-note">This study has no laboratory endpoints to record.</p>
               ) : active.endpoint === "dpph" || active.endpoint === "ldh" ? (
                 <>
-                  {endpointCoverageStatus(active.id, datasets, sections, activeStudy?.laboratoryOmissions) === "recorded" ? (
-                    <AssayPanel
-                      assay={active.endpoint}
-                      dataset={latestDataset(datasets, active.endpoint)}
-                      replicates={replicates[active.endpoint]}
-                      compounds={names}
-                      hepg2={hepg2}
-                      nanoparticle={nanoparticle}
-                      predictionLabels={subjectsForModule(active.endpoint, parties.compounds, parties.proteins, parties.cellLines)
-                        .filter((subject) => predictions.some((run) => run.endpoint === active.endpoint && runMatchesSubject(run, subject)))
-                        .map((subject) => subject.label)}
-                      onEnter={() => setEntryOpen(true)}
-                    />
-                  ) : (
-                    <EndpointStatus
-                      title={active.label}
-                      status={endpointCoverageStatus(active.id, datasets, sections, activeStudy?.laboratoryOmissions)}
-                      simulation={predictions.some((run) => (run.endpoint ?? run.module) === active.endpoint)}
-                      omission={activeStudy?.laboratoryOmissions?.[active.id]}
-                      marking={marking}
-                      onAdd={() => setEntryOpen(true)}
-                      onEdit={() => setEntryOpen(true)}
-                      onMark={() => setMarking(true)}
-                      onSave={async (reason, notes) => { await markNotTested(active.id, reason, notes); setMarking(false) }}
-                      onClear={async () => { await clearNotTested(active.id); setMarking(false) }}
-                    />
-                  )}
+                  {active.endpoint === "ldh" && cellLines.length > 0 ? (
+                    <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-3 py-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mr-1">
+                        Cell Line Model:
+                      </span>
+                      {cellLines.map((line) => {
+                        const isSelected = activeCellLine?.id === line.id
+                        const hasRec = Boolean(latestDatasetForCellLine(datasets, "ldh", line, cellLines))
+                        return (
+                          <button
+                            key={line.id}
+                            type="button"
+                            onClick={() => setSelectedCellLineId(line.id)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                              isSelected
+                                ? "border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-emerald-400"
+                            }`}
+                          >
+                            <span>{line.name}</span>
+                            <span
+                              className={
+                                line.lineType === "normal"
+                                  ? "rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold uppercase text-emerald-700 dark:text-emerald-300"
+                                  : "rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold uppercase text-amber-700 dark:text-amber-300"
+                              }
+                            >
+                              {line.lineType === "normal" ? "Normal" : "Cancer"}
+                            </span>
+                            {hasRec ? <Check size={12} className="text-emerald-600 dark:text-emerald-400" /> : null}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ) : null}
+                  {(() => {
+                    const activeDs =
+                      active.endpoint === "ldh"
+                        ? latestDatasetForCellLine(datasets, "ldh", activeCellLine, cellLines)
+                        : latestDataset(datasets, "dpph")
+                    const activeReps = activeDs ? replicatesByDataset[activeDs.id] ?? [] : []
+                    const showAssayPanel =
+                      Boolean(activeDs) ||
+                      (active.endpoint === "dpph" &&
+                        endpointCoverageStatus(active.id, datasets, sections, activeStudy?.laboratoryOmissions) === "recorded")
+                    return showAssayPanel ? (
+                      <AssayPanel
+                        assay={active.endpoint}
+                        dataset={activeDs}
+                        replicates={activeReps}
+                        compounds={names}
+                        cellLine={active.endpoint === "ldh" ? activeCellLine : undefined}
+                        nanoparticle={nanoparticle}
+                        predictionLabels={subjectsForModule(active.endpoint, parties.compounds, parties.proteins, parties.cellLines)
+                          .filter((subject) => predictions.some((run) => run.endpoint === active.endpoint && runMatchesSubject(run, subject)))
+                          .map((subject) => subject.label)}
+                        onEnter={() => setEntryOpen(true)}
+                      />
+                    ) : (
+                      <EndpointStatus
+                        title={
+                          active.endpoint === "ldh" && activeCellLine
+                            ? `${active.label} — ${activeCellLine.name} (${activeCellLine.lineType === "normal" ? "Normal" : "Cancer"})`
+                            : active.label
+                        }
+                        status={
+                          active.endpoint === "ldh" && activeCellLine
+                            ? "pending"
+                            : endpointCoverageStatus(active.id, datasets, sections, activeStudy?.laboratoryOmissions)
+                        }
+                        simulation={predictions.some((run) => (run.endpoint ?? run.module) === active.endpoint)}
+                        omission={activeStudy?.laboratoryOmissions?.[active.id]}
+                        marking={marking}
+                        onAdd={() => setEntryOpen(true)}
+                        onEdit={() => setEntryOpen(true)}
+                        onMark={() => setMarking(true)}
+                        onSave={async (reason, notes) => { await markNotTested(active.id, reason, notes); setMarking(false) }}
+                        onClear={async () => { await clearNotTested(active.id); setMarking(false) }}
+                      />
+                    )
+                  })()}
                 </>
               ) : active.endpoint === "mtt" || active.endpoint === "ros" || active.endpoint === "bax" || active.endpoint === "hippo_yap" ? (
                 <>
-                  <EndpointStatus
-                    title={active.label}
-                    status={endpointCoverageStatus(active.id, datasets, sections, activeStudy?.laboratoryOmissions)}
-                    simulation={predictions.some((run) => (run.endpoint ?? run.module) === active.endpoint)}
-                    omission={activeStudy?.laboratoryOmissions?.[active.id]}
-                    marking={marking}
-                    onAdd={() => setFlexOpen(true)}
-                    onView={() => setShowResult((open) => !open)}
-                    onEdit={() => setFlexOpen(true)}
-                    onMark={() => setMarking(true)}
-                    onSave={async (reason, notes) => { await markNotTested(active.id, reason, notes); setMarking(false) }}
-                    onClear={async () => { await clearNotTested(active.id); setMarking(false) }}
-                  />
-                  {showResult && latestDataset(datasets, active.endpoint) ? (
-                    <FlexibleResult dataset={latestDataset(datasets, active.endpoint)!} endpoint={active.endpoint} />
+                  {cellLines.length > 0 ? (
+                    <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-3 py-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mr-1">
+                        Cell Line Model:
+                      </span>
+                      {cellLines.map((line) => {
+                        const isSelected = activeCellLine?.id === line.id
+                        const hasRec = Boolean(latestDatasetForCellLine(datasets, active.endpoint, line, cellLines))
+                        return (
+                          <button
+                            key={line.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedCellLineId(line.id)
+                              setShowResult(Boolean(latestDatasetForCellLine(datasets, active.endpoint, line, cellLines)))
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                              isSelected
+                                ? "border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-emerald-400"
+                            }`}
+                          >
+                            <span>{line.name}</span>
+                            <span
+                              className={
+                                line.lineType === "normal"
+                                  ? "rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold uppercase text-emerald-700 dark:text-emerald-300"
+                                  : "rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold uppercase text-amber-700 dark:text-amber-300"
+                              }
+                            >
+                              {line.lineType === "normal" ? "Normal" : "Cancer"}
+                            </span>
+                            {hasRec ? <Check size={12} className="text-emerald-600 dark:text-emerald-400" /> : null}
+                          </button>
+                        )
+                      })}
+                    </div>
                   ) : null}
+                  {(() => {
+                    const activeFlexDs = latestDatasetForCellLine(datasets, active.endpoint, activeCellLine, cellLines)
+                    const flexStatus = activeFlexDs
+                      ? "recorded"
+                      : cellLines.length > 1 && activeCellLine
+                        ? "pending"
+                        : endpointCoverageStatus(active.id, datasets, sections, activeStudy?.laboratoryOmissions)
+                    return (
+                      <>
+                        <EndpointStatus
+                          title={
+                            activeCellLine
+                              ? `${active.label} — ${activeCellLine.name} (${activeCellLine.lineType === "normal" ? "Normal" : "Cancer"})`
+                              : active.label
+                          }
+                          status={flexStatus}
+                          simulation={predictions.some((run) => (run.endpoint ?? run.module) === active.endpoint)}
+                          omission={activeStudy?.laboratoryOmissions?.[active.id]}
+                          marking={marking}
+                          onAdd={() => setFlexOpen(true)}
+                          onView={() => setShowResult((open) => !open)}
+                          onEdit={() => setFlexOpen(true)}
+                          onMark={() => setMarking(true)}
+                          onSave={async (reason, notes) => { await markNotTested(active.id, reason, notes); setMarking(false) }}
+                          onClear={async () => { await clearNotTested(active.id); setMarking(false) }}
+                        />
+                        {showResult && activeFlexDs ? (
+                          <FlexibleResult dataset={activeFlexDs} endpoint={active.endpoint} />
+                        ) : null}
+                      </>
+                    )
+                  })()}
                 </>
               ) : null}
             </article>
@@ -824,12 +939,19 @@ export function LaboratoryWorkspace({
         Analysis can continue with the laboratory evidence currently available. Missing experiments will be identified in the final interpretation.
       </p>
 
-      {entryOpen && (active?.endpoint === "dpph" || active?.endpoint === "ldh") ? (
+      {entryOpen && (active?.endpoint === "dpph" || active?.endpoint === "ldh") ? (() => {
+        const dialogDataset =
+          active.endpoint === "ldh"
+            ? latestDatasetForCellLine(datasets, "ldh", activeCellLine, cellLines)
+            : latestDataset(datasets, "dpph")
+        const dialogReplicates = dialogDataset ? replicatesByDataset[dialogDataset.id] ?? [] : []
+        return (
         <AssayDialog
           assay={active.endpoint}
-          dataset={latestDataset(datasets, active.endpoint)}
-          replicates={replicates[active.endpoint]}
-          hepg2={hepg2}
+          dataset={dialogDataset}
+          replicates={dialogReplicates}
+          cellLines={cellLines}
+          selectedCellLine={activeCellLine}
           nanoparticle={nanoparticle}
           onClose={() => {
             if (!savingRef.current) setEntryOpen(false)
@@ -839,7 +961,13 @@ export function LaboratoryWorkspace({
             if (savingRef.current) return
             savingRef.current = true
             try {
-              const existing = latestDataset(datasets, active.endpoint)
+              const savedCellLine = input.cellLineId
+                ? cellLines.find((c) => c.id === input.cellLineId)
+                : activeCellLine
+              const existing =
+                active.endpoint === "ldh"
+                  ? latestDatasetForCellLine(datasets, "ldh", savedCellLine, cellLines)
+                  : latestDataset(datasets, "dpph")
               const { dataset: saved, replicates: savedRows } = await saveLabAssayWithReplicates(
                 activeStudy.id,
                 { id: user.uid },
@@ -855,6 +983,7 @@ export function LaboratoryWorkspace({
                 existing ? { existingDatasetId: existing.id } : undefined,
               )
               applySavedDataset(saved, savedRows)
+              if (saved.cellLineId) setSelectedCellLineId(saved.cellLineId)
               setEntryOpen(false)
               showToast("Laboratory result saved successfully!")
               notifyLabProgress()
@@ -866,16 +995,17 @@ export function LaboratoryWorkspace({
             }
           }}
         />
-      ) : null}
+        )
+      })() : null}
 
       {flexOpen && (active?.endpoint === "mtt" || active?.endpoint === "ros" || active?.endpoint === "bax" || active?.endpoint === "hippo_yap") ? (
         <FlexibleLabDialog
           endpoint={active.endpoint}
           compounds={compounds.map((row) => ({ id: row.id, name: row.name }))}
-          cellLines={cellLines.map((row) => ({ id: row.id, name: row.name }))}
+          cellLines={cellLines.map((row) => ({ id: row.id, name: row.name, lineType: row.lineType }))}
           proteins={proteins.map((row) => ({ id: row.id, name: row.name }))}
-          defaultCellLineId={hepg2?.id ?? cellLines[0]?.id}
-          dataset={latestDataset(datasets, active.endpoint)}
+          defaultCellLineId={activeCellLine?.id ?? cellLines[0]?.id}
+          dataset={latestDatasetForCellLine(datasets, active.endpoint, activeCellLine, cellLines)}
           onClose={() => {
             if (!savingRef.current) setFlexOpen(false)
           }}
@@ -885,11 +1015,19 @@ export function LaboratoryWorkspace({
             savingRef.current = true
             try {
               const actor = { id: user.uid }
-              const existing = latestDataset(datasets, active.endpoint)
+              const savedLine = input.cellLineId
+                ? cellLines.find((c) => c.id === input.cellLineId)
+                : input.cellLineName
+                  ? cellLines.find((c) => c.name.toLowerCase() === input.cellLineName?.toLowerCase())
+                  : undefined
+              const existing = savedLine
+                ? latestDatasetForCellLine(datasets, active.endpoint, savedLine, cellLines)
+                : latestDataset(datasets, active.endpoint)
               const saved = existing
                 ? await updateLabDataset(activeStudy.id, existing.id, actor, input)
                 : await createLabDataset(activeStudy.id, actor, input)
               applySavedDataset(saved)
+              if (saved.cellLineId) setSelectedCellLineId(saved.cellLineId)
               setFlexOpen(false)
               setShowResult(true)
               showToast("Laboratory result saved successfully!")
@@ -1134,7 +1272,7 @@ function AssayPanel({
   dataset,
   replicates,
   compounds,
-  hepg2,
+  cellLine,
   nanoparticle,
   predictionLabels,
   onEnter,
@@ -1143,7 +1281,7 @@ function AssayPanel({
   dataset?: LabDataset
   replicates: LabReplicate[]
   compounds: string[]
-  hepg2?: CellLineRecord
+  cellLine?: CellLineRecord
   nanoparticle?: NanoparticleFormulation | null
   predictionLabels: string[]
   onEnter: () => void
@@ -1178,7 +1316,7 @@ function AssayPanel({
           <p className="phyto-subtitle">
             {assay === "dpph"
               ? "Wet-lab antioxidant radical-scavenging spectrophotometric assay at 517 nm."
-              : "Wet-lab LDH cytotoxicity and cell membrane integrity assay on HepG2 at 490 nm."}
+              : `Wet-lab LDH cytotoxicity and cell membrane integrity assay on ${cellLine?.name ?? dataset?.cellLineName ?? "selected cell line"} at 490 nm.`}
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
@@ -1187,7 +1325,7 @@ function AssayPanel({
             type="button"
             className="phyto-select"
             onClick={onEnter}
-            disabled={assay === "ldh" && !hepg2}
+            disabled={assay === "ldh" && !cellLine}
           >
             {recorded ? (
               <>
@@ -1211,7 +1349,13 @@ function AssayPanel({
         </li>
         <li>
           <span>Model & System</span>
-          <strong>{assay === "dpph" ? "DPPH Radicals (517 nm)" : (hepg2 ? `${hepg2.name} Cell Culture` : "HepG2 Culture")}</strong>
+          <strong>
+            {assay === "dpph"
+              ? "DPPH Radicals (517 nm)"
+              : cellLine
+                ? `${cellLine.name} (${cellLine.lineType === "normal" ? "Normal" : "Cancer"})`
+                : dataset?.cellLineName ?? "No cell line selected"}
+          </strong>
         </li>
         <li>
           <span>Experimental Coverage</span>
@@ -1233,7 +1377,7 @@ function AssayPanel({
         {assay === "dpph" ? (
           <div><dt>Wavelength</dt><dd>517 nm</dd></div>
         ) : (
-          <div><dt>Cell line</dt><dd>{hepg2 ? hepg2.name : "HepG2 is not selected"}</dd></div>
+          <div><dt>Cell line</dt><dd>{cellLine ? `${cellLine.name} (${cellLine.lineType === "normal" ? "Normal" : "Cancer"})` : "No cell line selected"}</dd></div>
         )}
         {assay === "ldh" ? (
           <div>
@@ -1266,7 +1410,7 @@ function AssayPanel({
               <p className="dock-empty-title">No laboratory results recorded yet.</p>
               <p className="phyto-missing">Status: Not recorded</p>
             </div>
-            <button type="button" className="phyto-select" onClick={onEnter} disabled={assay === "ldh" && !hepg2}>
+            <button type="button" className="phyto-select" onClick={onEnter} disabled={assay === "ldh" && !cellLine}>
               Enter Laboratory Results
             </button>
           </div>
@@ -1486,7 +1630,8 @@ function AssayDialog({
   assay,
   dataset,
   replicates,
-  hepg2,
+  cellLines,
+  selectedCellLine,
   nanoparticle,
   onClose,
   onSave,
@@ -1494,12 +1639,18 @@ function AssayDialog({
   assay: "dpph" | "ldh"
   dataset?: LabDataset
   replicates: LabReplicate[]
-  hepg2?: CellLineRecord
+  cellLines: CellLineRecord[]
+  selectedCellLine?: CellLineRecord
   nanoparticle?: NanoparticleFormulation | null
   onClose: () => void
   onSave: (input: LabDatasetInput, rows: LabReplicate[]) => Promise<void>
 }) {
   const [draft, setDraft] = useState<AssayDraft>(() => draftFromDataset(assay, dataset, replicates))
+  const [dialogCellLineId, setDialogCellLineId] = useState<string>(
+    () => dataset?.cellLineId ?? selectedCellLine?.id ?? cellLines[0]?.id ?? "",
+  )
+  const chosenCellLine =
+    cellLines.find((line) => line.id === dialogCellLineId) ?? selectedCellLine ?? cellLines[0]
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [mounted, setMounted] = useState(false)
@@ -1555,7 +1706,7 @@ function AssayDialog({
           setBusy(true)
           setMessage(null)
           try {
-            const built = buildAssayInput(assay, draft, hepg2)
+            const built = buildAssayInput(assay, draft, chosenCellLine)
             void onSave(built.input, built.rows)
               .catch((e) => {
                 setMessage(toUserFacingError(e, "The laboratory results could not be saved."))
@@ -1599,12 +1750,29 @@ function AssayDialog({
                   background: "#f8fafc",
                 }}
               >
-                <p style={{ margin: 0, fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase", color: "#64748b", fontWeight: 700 }}>
-                  Cell line
-                </p>
-                <p style={{ margin: "0.25rem 0 0", fontSize: 14, fontWeight: 600, color: "#0f172a" }}>
-                  {hepg2?.name ?? "HepG2 is not selected"}
-                </p>
+                <label style={{ display: "block", marginBottom: "0.45rem" }}>
+                  <span style={{ display: "block", fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase", color: "#64748b", fontWeight: 700, marginBottom: "0.3rem" }}>
+                    Cell line
+                  </span>
+                  {cellLines.length > 0 ? (
+                    <select
+                      value={dialogCellLineId}
+                      disabled={busy}
+                      onChange={(event) => setDialogCellLineId(event.target.value)}
+                      style={{ width: "100%", padding: "0.45rem 0.6rem", borderRadius: 6, border: "1px solid #cbd5e1", background: "#ffffff", color: "#0f172a", fontSize: 13.5, fontWeight: 600 }}
+                    >
+                      {cellLines.map((line) => (
+                        <option key={line.id} value={line.id}>
+                          {line.name} ({line.lineType === "normal" ? "Normal" : line.lineType === "cancer" ? "Cancer" : "Model"})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <p style={{ margin: "0.25rem 0 0", fontSize: 14, fontWeight: 600, color: "#0f172a" }}>
+                      No cell line selected in Research Setup
+                    </p>
+                  )}
+                </label>
                 <p style={{ margin: "0.85rem 0 0.45rem", fontSize: 13, fontWeight: 600, color: "#0f172a" }}>
                   Include Nanoparticle?
                 </p>
@@ -1976,6 +2144,32 @@ function latestDataset(datasets: LabDataset[], assay: string): LabDataset | unde
   return datasets.filter((row) => row.assayType === assay).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
 }
 
+function latestDatasetForCellLine(
+  datasets: LabDataset[],
+  assay: string,
+  cellLine: CellLineRecord | undefined,
+  allCellLines: CellLineRecord[],
+): LabDataset | undefined {
+  const matchingAssay = datasets
+    .filter((row) => row.assayType === assay)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  if (!cellLine) return matchingAssay[0]
+  const exact = matchingAssay.find(
+    (row) =>
+      row.cellLineId === cellLine.id ||
+      (!row.cellLineId && row.cellLineName?.toLowerCase() === cellLine.name.toLowerCase()),
+  )
+  if (exact) return exact
+  // Backward compatibility: legacy records without cellLineId/cellLineName belong to the cancer/primary model only, never normal lines.
+  const isPrimaryFallback =
+    cellLine.lineType === "cancer" ||
+    (allCellLines.length === 1 && allCellLines[0]?.id === cellLine.id)
+  if (isPrimaryFallback) {
+    return matchingAssay.find((row) => !row.cellLineId && !row.cellLineName)
+  }
+  return undefined
+}
+
 function concentrationText(assay: "dpph" | "ldh", code: LabTreatmentCode, sample?: LabReplicate): string {
   const locked = LOCKED_TREATMENT_CONCENTRATIONS[code as "T3"]
   if (locked) return `${locked} µg/mL`
@@ -2029,10 +2223,10 @@ function draftFromDataset(assay: "dpph" | "ldh", dataset: LabDataset | undefined
 function buildAssayInput(
   assay: "dpph" | "ldh",
   draft: AssayDraft,
-  hepg2?: CellLineRecord,
+  cellLine?: CellLineRecord,
 ): { input: LabDatasetInput; rows: LabReplicate[] } {
   if (!draft.date.trim()) throw new Error("Experiment date is required.")
-  if (assay === "ldh" && !hepg2) throw new Error("Experimental LDH uses HepG2. Select HepG2 in Research Setup before recording this assay.")
+  if (assay === "ldh" && !cellLine) throw new Error("Select a cell line in Research Setup before recording an LDH assay.")
   const ldhNanoparticleSetup =
     assay === "ldh"
       ? validateLdhNanoparticleSetup(
@@ -2104,8 +2298,8 @@ function buildAssayInput(
     assayType: assay,
     endpointType: assay,
     datasetName: draft.batch.trim() || (assay === "dpph" ? "DPPH Assay" : "LDH Assay"),
-    cellLineId: assay === "ldh" ? hepg2?.id : undefined,
-    cellLineName: assay === "ldh" ? hepg2?.name : undefined,
+    cellLineId: assay === "ldh" ? cellLine?.id : undefined,
+    cellLineName: assay === "ldh" ? cellLine?.name : undefined,
     laboratoryName: draft.operator.trim(),
     datePerformed: draft.date,
     protocolReference: formula,

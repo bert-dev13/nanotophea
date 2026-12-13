@@ -2,7 +2,14 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createStudy, deleteStudy, getStudy } from "@/lib/repositories/studyRepository"
 import { query, queryOne, execute, transaction } from "@/lib/db/mysql"
+import { setupDisposableTestDatabase, type DisposableTestDatabase } from "@/lib/db/testDatabase"
 import type { UserProfile } from "@/lib/domain/models"
+
+let testDb: DisposableTestDatabase | null = null
+
+test.before(async () => {
+  testDb = await setupDisposableTestDatabase("delete_study")
+})
 
 const testOwner: UserProfile = {
   id: "test-delete-owner-1",
@@ -185,6 +192,5 @@ test("deleteStudy: transaction rollback on error ensures atomicity", async () =>
 })
 
 test.after(async () => {
-  const { getPool } = await import("@/lib/db/mysql")
-  await getPool().end()
+  if (testDb) await testDb.teardown()
 })

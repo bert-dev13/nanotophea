@@ -31,6 +31,13 @@ const ROLES: Array<{ id: LabObservationRole | ""; label: string }> = [
 interface Party {
   id: string
   name: string
+  lineType?: "cancer" | "normal" | "other"
+}
+
+function cellLineOptionLabel(line: Party): string {
+  if (line.lineType === "normal") return `${line.name} (Normal)`
+  if (line.lineType === "cancer") return `${line.name} (Cancer)`
+  return line.name
 }
 
 interface RowDraft {
@@ -199,23 +206,21 @@ export function FlexibleLabDialog({
               </label>
             ) : null}
           </div>
-          {endpoint === "mtt" || endpoint === "ros" ? (
-            <div className="dock-field-row">
-              {cellLines.length > 0 ? (
-                <label>Cell line
-                  <select value={draft.cellLineId} onChange={(event) => {
-                    const id = event.target.value
-                    const line = cellLines.find((item) => item.id === id)
-                    setDraft((current) => ({ ...current, cellLineId: id, cellLineName: line?.name ?? current.cellLineName }))
-                  }}>
-                    <option value="">Recorded below</option>
-                    {cellLines.map((line) => <option key={line.id} value={line.id}>{line.name}</option>)}
-                  </select>
-                </label>
-              ) : null}
-              <label>Cell line used<input value={draft.cellLineName} onChange={set("cellLineName")} /></label>
-            </div>
-          ) : null}
+          <div className="dock-field-row">
+            {cellLines.length > 0 ? (
+              <label>Cell line
+                <select value={draft.cellLineId} onChange={(event) => {
+                  const id = event.target.value
+                  const line = cellLines.find((item) => item.id === id)
+                  setDraft((current) => ({ ...current, cellLineId: id, cellLineName: line?.name ?? current.cellLineName }))
+                }}>
+                  <option value="">Recorded below</option>
+                  {cellLines.map((line) => <option key={line.id} value={line.id}>{cellLineOptionLabel(line)}</option>)}
+                </select>
+              </label>
+            ) : null}
+            <label>Cell line used<input value={draft.cellLineName} onChange={set("cellLineName")} placeholder="e.g. HepG2, THLE-2, MIHA" /></label>
+          </div>
           {endpoint === "bax" || endpoint === "hippo_yap" ? (
             <label>Target
               <select value={draft.proteinId} onChange={set("proteinId")}>

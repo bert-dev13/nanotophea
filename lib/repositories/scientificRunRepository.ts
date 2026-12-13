@@ -1025,6 +1025,15 @@ export async function createPredictionRun(
   input: PredictionRunInput
 ): Promise<PredictionRun> {
   const validated = PredictionRunInputSchema.parse(input)
+  if (validated.cellLineId) {
+    const ownedCellLine = await queryOne(
+      `SELECT id FROM cell_lines WHERE id = ? AND study_id = ?`,
+      [validated.cellLineId, studyId]
+    )
+    if (!ownedCellLine) {
+      throw new Error("Selected cell line does not belong to this study.")
+    }
+  }
   const id = generateDocId()
   const now = new Date().toISOString()
 
@@ -1144,6 +1153,15 @@ export async function updatePredictionRun(
 
   if (scientificReplace) {
     const payload = input as PredictionRunInput
+    if (payload.cellLineId) {
+      const ownedCellLine = await queryOne(
+        `SELECT id FROM cell_lines WHERE id = ? AND study_id = ?`,
+        [payload.cellLineId, studyId]
+      )
+      if (!ownedCellLine) {
+        throw new Error("Selected cell line does not belong to this study.")
+      }
+    }
     const inputParameters = bindAcknowledgementSimulationRunId(payload.inputParameters, id)
 
     const replacements: Array<[string, unknown]> = [

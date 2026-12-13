@@ -65,6 +65,13 @@ When the study includes a Chitosan–TPP nanoparticle formulation:
 - Refer only to recorded formulation and characterization values. Never invent nanoparticle sizes, zeta potentials, encapsulation efficiencies, or binding energies.
 - If the nanoparticle record is labeled TEST DATA (or synthetic), do NOT synthesize it as genuine experimental evidence or laboratory findings in the scientific interpretation. Explicitly treat it as software validation data only.
 
+When comparing cancer cell lines (e.g. HepG2) and normal liver cell lines (e.g. THLE-2, MIHA):
+- Discuss cancer-cell and normal-cell responses separately.
+- Identify possible selective activity ONLY when supported by genuine experimental evidence (such as a valid Selectivity Index calculated from paired experimental IC50 values under compatible conditions).
+- Distinguish computational predictions/simulations from experimental findings; never treat HepG2 data as a substitute for normal-cell data.
+- Clearly identify missing normal-cell or cancer-cell measurements and limitations.
+- Never claim selectivity based only on docking affinities or computational predictions.
+
 Return one JSON object and nothing else. Use null for an endpoint finding when that endpoint has no usable evidence. overallInterpretation, computationalFindings, laboratoryFindings, computationalVsExperimental, limitations, and conclusion must be non-empty strings grounded in STUDY_CONTEXT. computationalFindings covers docking and biological predictions. laboratoryFindings covers genuine experimental records only. computationalVsExperimental is the integrated interpretation. Use supports, is consistent with, suggests, or provides evidence for only when the supplied evidence justifies that wording.
 
 JSON shape:

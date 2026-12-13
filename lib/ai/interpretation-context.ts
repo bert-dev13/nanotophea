@@ -29,6 +29,7 @@ import type { AdmetRun, LabReplicate } from "@/lib/domain/models"
 import { LabReplicateSchema } from "@/lib/domain/models"
 import { dockingSystemLabels, isCompleteDockingProfile, profileSpecForProtein } from "@/lib/docking/profiles"
 import { computeExperimentalStatistics } from "@/lib/statistics/runAnalysis"
+import { buildCancerVsNormalComparison } from "@/lib/comparison/cancerVsNormal"
 import type { InterpretationEvidenceSummary } from "@/lib/ai/types"
 
 const ENDPOINT_LABEL: Record<string, string> = {
@@ -108,8 +109,8 @@ export async function buildInterpretationStudyContext(studyId: string): Promise<
     query<any>("SELECT * FROM cell_lines WHERE study_id = ?", [studyId]),
     query<any>("SELECT * FROM admet_runs WHERE study_id = ? LIMIT 40", [studyId]),
     query<any>("SELECT * FROM docking_runs WHERE study_id = ? LIMIT 12", [studyId]),
-    query<any>("SELECT * FROM biological_predictions WHERE study_id = ? LIMIT 24", [studyId]),
-    query<any>("SELECT * FROM laboratory_datasets WHERE study_id = ? LIMIT 24", [studyId]),
+    query<any>("SELECT * FROM biological_predictions WHERE study_id = ? ORDER BY updated_at DESC LIMIT 120", [studyId]),
+    query<any>("SELECT * FROM laboratory_datasets WHERE study_id = ? ORDER BY updated_at DESC LIMIT 60", [studyId]),
     query<any>("SELECT * FROM statistics_analyses WHERE study_id = ? LIMIT 8", [studyId]),
     query<any>("SELECT * FROM comparisons WHERE study_id = ? LIMIT 8", [studyId]),
     query<any>("SELECT * FROM `references` WHERE study_id = ? LIMIT 8", [studyId]),
@@ -264,30 +265,55 @@ export async function buildInterpretationStudyContext(studyId: string): Promise<
       continue
     }
     const matches = datasets.filter((item) => text(item.assayType || item.assay) === row.key)
-    const dataset = [...matches]
+    const genuine = [...matches]
       .filter((item) => !syntheticDemoRecord(item))
-      .sort((a, b) => text(b.updatedAt).localeCompare(text(a.updatedAt)))[0]
-    if (!dataset) {
+      .sort((a, b) => text(b.updatedAt).localeCompare(text(a.updatedAt)))
+    if (genuine.length === 0) {
       const synthetic = matches.some((item) => syntheticDemoRecord(item))
       lines.push(synthetic
         ? `${row.label}: stored record is SYNTHETIC. It is not experimental evidence. Experimental evidence is currently unavailable.`
         : `${row.label}: no experimental record. Experimental evidence is currently unavailable.`)
       continue
     }
-    lines.push(`${row.label}: experimental dataset recorded (${text(dataset.datasetName)}).`)
-    const observations = Array.isArray(dataset.observations) ? dataset.observations as Array<Record<string, unknown>> : []
-    const detail = observations.slice(0, 8).flatMap((obs) => {
-      const label = text(obs.treatment) || text(obs.parameter) || "measurement"
-      const replicates = Array.isArray(obs.replicates) ? obs.replicates.length : 0
-      const mean = finite(obs.mean)
-      const sd = finite(obs.sd)
-      const storedUnit = text(obs.unit)
-      const responseUnit = storedUnit && !isConcentrationUnit(storedUnit) ? storedUnit : ""
-      const concentration = text(obs.concentration)
-      const parameter = text(obs.parameter)
-      return [`${label}: ${replicates > 0 ? `${replicates} replicates` : "measurement stored"}${parameter ? `, parameter ${parameter}` : ""}${mean != null ? `, mean ${mean}${responseUnit ? ` ${responseUnit}` : ""}` : ""}${sd != null ? `, SD ${sd}` : ""}${concentration ? `, concentration ${concentration}${isConcentrationUnit(storedUnit) ? ` ${storedUnit}` : ""}` : ""}`]
-    })
-    if (detail.length) lines.push(`${row.label} stored measurements: ${detail.join("; ")}`)
+    // Keep the latest genuine experimental dataset per distinct cell line so Cancer and Normal models are both represented.
+    const latestPerCellLine: typeof genuine = []
+    const seenCellKeys = new Set<string>()
+    for (const ds of genuine) {
+      const cellKey = text(ds.cellLineId) || text(ds.cellLineName).toLowerCase() || "__default__"
+      if (seenCellKeys.has(cellKey)) continue
+      seenCellKeys.add(cellKey)
+      latestPerCellLine.push(ds)
+    }
+    for (const dataset of latestPerCellLine) {
+      const cellLine = dataset.cellLineId
+        ? cellLines.find((c) => c.id === dataset.cellLineId)
+        : dataset.cellLineName
+          ? cellLines.find((c) => c.name.toLowerCase() === dataset.cellLineName?.toLowerCase())
+          : undefined
+      const cellTag = cellLine
+        ? ` [${cellLine.name} · ${cellLine.lineType === "normal" ? "Normal" : cellLine.lineType === "cancer" ? "Cancer" : "Model"}]`
+        : dataset.cellLineName
+          ? ` [${dataset.cellLineName}]`
+          : ""
+      const ic50Tag =
+        dataset.ic50?.value != null && Number.isFinite(dataset.ic50.value)
+          ? ` IC50 ${dataset.ic50.value} ${text(dataset.ic50.unit)}`
+          : ""
+      lines.push(`${row.label}${cellTag}: experimental dataset recorded (${text(dataset.datasetName)}).${ic50Tag}`)
+      const observations = Array.isArray(dataset.observations) ? dataset.observations as Array<Record<string, unknown>> : []
+      const detail = observations.slice(0, 8).flatMap((obs) => {
+        const label = text(obs.treatment) || text(obs.parameter) || "measurement"
+        const replicates = Array.isArray(obs.replicates) ? obs.replicates.length : 0
+        const mean = finite(obs.mean)
+        const sd = finite(obs.sd)
+        const storedUnit = text(obs.unit)
+        const responseUnit = storedUnit && !isConcentrationUnit(storedUnit) ? storedUnit : ""
+        const concentration = text(obs.concentration)
+        const parameter = text(obs.parameter)
+        return [`${label}: ${replicates > 0 ? `${replicates} replicates` : "measurement stored"}${parameter ? `, parameter ${parameter}` : ""}${mean != null ? `, mean ${mean}${responseUnit ? ` ${responseUnit}` : ""}` : ""}${sd != null ? `, SD ${sd}` : ""}${concentration ? `, concentration ${concentration}${isConcentrationUnit(storedUnit) ? ` ${storedUnit}` : ""}` : ""}`]
+      })
+      if (detail.length) lines.push(`${row.label}${cellTag} stored measurements: ${detail.join("; ")}`)
+    }
   }
   const characterization = datasets.flatMap((row) => {
     const assay = text(row.assayType || row.assay)
@@ -302,6 +328,41 @@ export async function buildInterpretationStudyContext(studyId: string): Promise<
   lines.push("", "STATISTICS")
   const statisticLines = await statisticsText(studyId, datasets, statistics)
   lines.push(statisticLines.length ? statisticLines.join("\n") : "No statistical analysis is stored.")
+
+  lines.push("", "CANCER VS. NORMAL CELL COMPARISON")
+  const cvn = buildCancerVsNormalComparison({
+    cellLines,
+    predictions: rawPredictionRows.map(mapPredictionRun),
+    datasets,
+  })
+  lines.push(
+    `Cancer models: ${cvn.cancerCellLines.length ? cvn.cancerCellLines.map((c) => c.name).join(", ") : "none selected"}`,
+    `Normal liver models: ${cvn.normalCellLines.length ? cvn.normalCellLines.map((c) => c.name).join(", ") : "none selected"}`,
+  )
+  if (cvn.predictionsByModel.cancer.length) {
+    lines.push(
+      `Cancer-model predictions: ${cvn.predictionsByModel.cancer.map((p) => `${p.endpoint.toUpperCase()} on ${p.cellLineName} [${p.evidenceClass}]: ${p.summaryText}`).join(" | ")}`,
+    )
+  }
+  if (cvn.predictionsByModel.normal.length) {
+    lines.push(
+      `Normal-model predictions: ${cvn.predictionsByModel.normal.map((p) => `${p.endpoint.toUpperCase()} on ${p.cellLineName} [${p.evidenceClass}]: ${p.summaryText}`).join(" | ")}`,
+    )
+  }
+  if (cvn.experimentalByModel.cancer.length) {
+    lines.push(
+      `Cancer-model EXPERIMENTAL results: ${cvn.experimentalByModel.cancer.map((e) => `${e.endpoint.toUpperCase()} on ${e.cellLineName}: ${e.summaryText}`).join(" | ")}`,
+    )
+  }
+  if (cvn.experimentalByModel.normal.length) {
+    lines.push(
+      `Normal-model EXPERIMENTAL results: ${cvn.experimentalByModel.normal.map((e) => `${e.endpoint.toUpperCase()} on ${e.cellLineName}: ${e.summaryText}`).join(" | ")}`,
+    )
+  }
+  lines.push(`Selectivity Index (SI = IC50 normal / IC50 cancer): ${cvn.overallSelectivityMessage}`)
+  if (cvn.missingNotes.length) {
+    lines.push(`Cancer vs. Normal limitations: ${cvn.missingNotes.join(" ")}`)
+  }
 
   lines.push("", "COMPARISON LIMITS")
   if (comparisons.length === 0) lines.push("No stored comparison record.")

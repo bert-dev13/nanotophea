@@ -5,6 +5,7 @@ export interface PredictionParty {
   name: string
   gene?: string
   pathway?: string
+  lineType?: "cancer" | "normal" | "other"
 }
 
 export interface PredictionSubject {
@@ -13,6 +14,7 @@ export interface PredictionSubject {
   compoundName: string
   cellLineId?: string
   cellLineName?: string
+  cellLineType?: "cancer" | "normal" | "other"
   proteinId?: string
   proteinName?: string
   label: string
@@ -98,6 +100,7 @@ export function subjectsForModule(
         compoundName: compound.name,
         cellLineId: line.id,
         cellLineName: line.name,
+        ...(line.lineType ? { cellLineType: line.lineType } : {}),
         label: `${compound.name} × ${line.name}`,
       })),
     )
@@ -211,7 +214,9 @@ export interface FilterablePredictionJob {
   subject: {
     label: string
     compoundName: string
+    cellLineId?: string
     cellLineName?: string
+    cellLineType?: "cancer" | "normal" | "other"
     proteinName?: string
   }
 }

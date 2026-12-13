@@ -9,6 +9,7 @@ import {
 export interface PredictionsRouteDeps {
   getSessionUser: (request: Request) => Promise<{ id: string } | null>
   loadStudyAccess: (studyId: string) => Promise<PredictionRequestAccess | null>
+  verifyCellLineBelongsToStudy?: (studyId: string, cellLineId: string) => Promise<boolean>
 }
 
 /**
@@ -29,6 +30,7 @@ export async function postScientificPredictions(
   }
 
   const studyId = (body?.studyId ?? body?.features?.studyId)?.trim()
+  const cellLineId = body?.features?.cellLineId?.trim()
   let studyAccess: PredictionRequestAccess | null = null
   if (studyId && user?.id) {
     try {
@@ -36,6 +38,16 @@ export async function postScientificPredictions(
     } catch {
       // Do not leak DB internals; treat as inaccessible.
       studyAccess = null
+    }
+  }
+
+  if (studyId && cellLineId && user?.id && deps.verifyCellLineBelongsToStudy) {
+    const belongs = await deps.verifyCellLineBelongsToStudy(studyId, cellLineId).catch(() => false)
+    if (!belongs) {
+      return NextResponse.json(
+        { error: "Selected cell line does not belong to this study." },
+        { status: 400 },
+      )
     }
   }
 

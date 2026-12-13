@@ -26,5 +26,12 @@ export async function POST(request: Request) {
         memberIds: members.map((row: { user_id: string }) => row.user_id),
       }
     },
+    verifyCellLineBelongsToStudy: async (studyId, cellLineId) => {
+      const row = await queryOne<any>(
+        "SELECT id FROM cell_lines WHERE id = ? AND study_id = ?",
+        [cellLineId, studyId],
+      )
+      return Boolean(row)
+    },
   })
 }

@@ -56,7 +56,7 @@ export const migration: Migration = {
             c.molecularWeight ?? null,
             c.chemicalClass ?? null,
             c.plantPart ?? null,
-            c.filterCategory ?? null,
+            c.filter ?? null,
             c.source ?? null,
             c.notes ?? null,
             now,

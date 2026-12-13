@@ -229,7 +229,13 @@ export async function loadStudyAISlice(studyId: string): Promise<StudyAISlice> {
     title: text(study.title) || "Untitled study",
     compounds: compounds.map((row) => text(row.name)).filter(Boolean),
     proteins: listedTargets(proteins.map((row) => text(row.gene) || text(row.geneSymbol) || text(row.name)).filter(Boolean)),
-    cellLines: cellLines.map((row) => text(row.name)).filter(Boolean),
+    cellLines: cellLines
+      .map((row) => {
+        const name = text(row.name)
+        if (!name) return ""
+        return row.lineType === "normal" ? `${name} (normal liver)` : row.lineType === "cancer" ? `${name} (cancer)` : name
+      })
+      .filter(Boolean),
     admetCount: admet.length,
     adme: admeLines(compounds, admet),
     docking: representativeDocking(docking.flatMap((row) => {
