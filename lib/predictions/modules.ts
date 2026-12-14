@@ -265,7 +265,29 @@ export function filterBiologicalPredictionJobs<T extends FilterablePredictionJob
 }
 
 /**
- * Resolves the active detail-panel job strictly from the visible filtered list.
+ * Normalizes a Stage 04 route/tab identifier (e.g. "hippo-yap", "mtt", "all")
+ * to its canonical PredictionEndpoint, or null when "all" / unrecognized.
+ */
+export function normalizePredictionTabToEndpoint(tab?: string | null): PredictionEndpoint | null {
+  if (!tab) return null
+  const normalized = tab.trim().toLowerCase()
+  if (normalized === "all") return null
+  if (normalized === "hippo-yap" || normalized === "hippo_yap") return "hippo_yap"
+  if (
+    normalized === "dpph" ||
+    normalized === "mtt" ||
+    normalized === "ldh" ||
+    normalized === "ros" ||
+    normalized === "bax"
+  ) {
+    return normalized
+  }
+  return null
+}
+
+/**
+ * Resolves the active detail-panel job strictly from the visible filtered list
+ * and (when a specific endpoint tab is active) enforces an exact endpoint match.
  * CRITICAL: Never falls back to `allJobs[0]` (e.g. DPPH) when a specific endpoint
  * tab (LDH, MTT, ROS, BAX, Hippo–YAP) or filter is active — doing so would display
  * DPPH results under another assay's tab.
@@ -273,12 +295,16 @@ export function filterBiologicalPredictionJobs<T extends FilterablePredictionJob
 export function resolveSelectedPredictionJob<T extends { key: string; endpoint: PredictionEndpoint }>(
   visibleJobs: T[],
   selectedJobKey: string,
+  activeEndpoint?: PredictionEndpoint | null,
 ): T | null {
-  if (visibleJobs.length === 0) return null
+  const eligibleJobs = activeEndpoint
+    ? visibleJobs.filter((j) => j.endpoint === activeEndpoint)
+    : visibleJobs
+  if (eligibleJobs.length === 0) return null
   if (selectedJobKey) {
-    const match = visibleJobs.find((j) => j.key === selectedJobKey)
+    const match = eligibleJobs.find((j) => j.key === selectedJobKey)
     if (match) return match
   }
-  return visibleJobs[0] ?? null
+  return eligibleJobs[0] ?? null
 }
 

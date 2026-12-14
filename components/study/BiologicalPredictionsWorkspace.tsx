@@ -49,6 +49,7 @@ import {
   filterRunnablePredictions,
   isPredictionCompletedWithResult,
   moduleIncluded,
+  normalizePredictionTabToEndpoint,
   predictionProgress,
   resolvePredictionStatus,
   resolveSelectedPredictionJob,
@@ -342,7 +343,12 @@ export function BiologicalPredictionsWorkspace({
       setEndpointFilter(tab)
       setSelectedJobKey("")
     }
-  }, [tab])
+  }, [tab, endpointFilter])
+
+  // When controlled by the route `tab` prop, treat the route tab as the source of truth
+  // so there is never a stale 1-frame render showing a previous endpoint's detail panel.
+  const activeTab = tab || endpointFilter
+  const activeEndpoint = normalizePredictionTabToEndpoint(activeTab)
 
   const handleTab = useCallback(
     (newTab: string) => {
@@ -484,25 +490,35 @@ export function BiologicalPredictionsWorkspace({
   const visibleJobs = useMemo(() => {
     const jobsWithStatus = allJobs.map((j) => ({ ...j, status: getJobStatus(j) }))
     const filtered = filterBiologicalPredictionJobs(jobsWithStatus, {
-      endpointFilter,
+      endpointFilter: activeTab,
       statusFilter: filter,
       query,
       heroLabels: HERO,
     })
     if (cellLineFilter === "all") return filtered
     return filtered.filter((j) => j.subject.cellLineType === cellLineFilter)
-  }, [allJobs, endpointFilter, filter, cellLineFilter, query, getJobStatus])
+  }, [allJobs, activeTab, filter, cellLineFilter, query, getJobStatus])
 
   const selectedJob = useMemo(
-    () => resolveSelectedPredictionJob(visibleJobs, selectedJobKey),
-    [visibleJobs, selectedJobKey],
+    () => resolveSelectedPredictionJob(visibleJobs, selectedJobKey, activeEndpoint),
+    [visibleJobs, selectedJobKey, activeEndpoint],
   )
 
+  // Strict rendering-boundary guard: never allow a prediction from another endpoint
+  // (such as DPPH) to render when a specific endpoint tab is active.
+  const validatedSelectedJob = useMemo(() => {
+    if (!selectedJob) return null
+    if (activeEndpoint && selectedJob.endpoint !== activeEndpoint) return null
+    return selectedJob
+  }, [selectedJob, activeEndpoint])
+
   useEffect(() => {
-    if (selectedJob && selectedJob.key !== selectedJobKey) {
-      setSelectedJobKey(selectedJob.key)
+    if (validatedSelectedJob && validatedSelectedJob.key !== selectedJobKey) {
+      setSelectedJobKey(validatedSelectedJob.key)
+    } else if (!validatedSelectedJob && selectedJobKey) {
+      setSelectedJobKey("")
     }
-  }, [selectedJob, selectedJobKey])
+  }, [validatedSelectedJob, selectedJobKey])
 
   const refreshRuns = useCallback(async () => {
     if (!studyId) return
@@ -668,7 +684,7 @@ export function BiologicalPredictionsWorkspace({
         {TABS.map((item) => {
           const tabJobs = item.id === "all" ? allJobs : allJobs.filter((j) => j.endpoint === item.module)
           const tabDone = tabJobs.filter((j) => getJobStatus(j) === "COMPLETED").length
-          const isSelected = endpointFilter === item.id
+          const isSelected = activeTab === item.id
 
           return (
             <button
@@ -885,7 +901,7 @@ export function BiologicalPredictionsWorkspace({
               <ul className="phyto-rows">
                 {visibleJobs.map((job, index) => {
                   const status = getJobStatus(job)
-                  const current = selectedJob?.key === job.key
+                  const current = validatedSelectedJob?.key === job.key
                   const saved = runs.find((run) => run.endpoint === job.endpoint && runMatchesSubject(run, job.subject))
                   const primarySnippet = primaryOutputSnippet(saved)
                   const endpointPill = TABS.find((t) => t.module === job.endpoint)?.label ?? job.endpoint
@@ -1033,29 +1049,29 @@ export function BiologicalPredictionsWorkspace({
             </aside>
 
             {/* RIGHT DETAIL: Individual phytochemical assay view */}
-            {selectedJob && activeStudy ? (
+            {validatedSelectedJob && activeStudy ? (
               <SubjectPrediction
-                key={selectedJob.key}
+                key={`${validatedSelectedJob.endpoint}:${validatedSelectedJob.key}`}
                 studyId={activeStudy.id}
-                endpoint={selectedJob.endpoint}
-                subject={selectedJob.subject}
-                literatureCellLine={selectedJob.subject.cellLineName ?? (cellLines.length === 1 ? cellLines[0]?.name : undefined)}
-                compound={compounds.find((row) => row.id === selectedJob.subject.compoundId)}
+                endpoint={validatedSelectedJob.endpoint}
+                subject={validatedSelectedJob.subject}
+                literatureCellLine={validatedSelectedJob.subject.cellLineName ?? (cellLines.length === 1 ? cellLines[0]?.name : undefined)}
+                compound={compounds.find((row) => row.id === validatedSelectedJob.subject.compoundId)}
                 proteins={proteins}
                 docking={docking}
-                skippedDocking={skippedDocking.filter((row) => row.compoundId === selectedJob.subject.compoundId)}
+                skippedDocking={skippedDocking.filter((row) => row.compoundId === validatedSelectedJob.subject.compoundId)}
                 admet={admet}
-                run={runs.find((row) => row.endpoint === selectedJob.endpoint && runMatchesSubject(row, selectedJob.subject))}
-                running={getJobStatus(selectedJob) === "RUNNING"}
-                queued={getJobStatus(selectedJob) === "QUEUED"}
-                runError={failures[selectedJob.key] ?? null}
+                run={runs.find((row) => row.endpoint === validatedSelectedJob.endpoint && runMatchesSubject(row, validatedSelectedJob.subject))}
+                running={getJobStatus(validatedSelectedJob) === "RUNNING"}
+                queued={getJobStatus(validatedSelectedJob) === "QUEUED"}
+                runError={failures[validatedSelectedJob.key] ?? null}
                 batch={batch}
                 rosOxidativeTargetKeys={
-                  selectedJob.endpoint === "ros"
-                    ? (rosTargetKeysBySubject[selectedJob.subject.key] ??
+                  validatedSelectedJob.endpoint === "ros"
+                    ? (rosTargetKeysBySubject[validatedSelectedJob.subject.key] ??
                       readRosOxidativeTargetKeysFromParameters(
                         runs.find(
-                          (row) => row.endpoint === "ros" && runMatchesSubject(row, selectedJob.subject),
+                          (row) => row.endpoint === "ros" && runMatchesSubject(row, validatedSelectedJob.subject),
                         )?.inputParameters,
                       ))
                     : []
@@ -1063,16 +1079,18 @@ export function BiologicalPredictionsWorkspace({
                 onRosOxidativeTargetsChange={(keys) => {
                   setRosTargetKeysBySubject((current) => ({
                     ...current,
-                    [selectedJob.subject.key]: keys,
+                    [validatedSelectedJob.subject.key]: keys,
                   }))
                 }}
-                onRun={() => requestExploratoryRun([selectedJob])}
+                onRun={() => requestExploratoryRun([validatedSelectedJob])}
                 onLibrary={() => setMobilePane("library")}
               />
             ) : (
-              <article className="phyto-detail">
+              <article className="phyto-detail" data-empty-endpoint={activeEndpoint ?? "all"}>
                 <p className="dock-note">
-                  No prediction subjects are available for the selected assay filter.
+                  {activeEndpoint
+                    ? `No ${TABS.find((t) => t.module === activeEndpoint)?.label ?? activeEndpoint.toUpperCase()} prediction subjects are available for the selected filter.`
+                    : "No prediction subjects are available for the selected assay filter."}
                 </p>
               </article>
             )}
@@ -1175,7 +1193,7 @@ export function BiologicalPredictionsWorkspace({
   )
 }
 
-function SubjectPrediction({
+export function SubjectPrediction({
   studyId,
   endpoint,
   subject,
@@ -1215,18 +1233,20 @@ function SubjectPrediction({
   onLibrary: () => void
 }) {
   const spec = ENDPOINT_SPECS[endpoint]
+  // Strict rendering-boundary guard inside SubjectPrediction: reject any run whose endpoint does not match.
+  const validatedRun = run && run.endpoint === endpoint ? run : undefined
   const features = featuresForSubject(studyId, subject, compound, proteins, docking, admet, endpoint)
   const search = literatureSearch(endpoint, subject.compoundName, literatureCellLine)
-  const isCompletedWithValidResult = canShowScientificEvidence(run, { running, runError })
-  const evidenceBadge = predictionEvidenceBadgeType(endpoint, isCompletedWithValidResult ? run : null)
-  const display = isCompletedWithValidResult ? sanitizePredictionDisplay(run) : null
+  const isCompletedWithValidResult = canShowScientificEvidence(validatedRun, { running, runError })
+  const evidenceBadge = predictionEvidenceBadgeType(endpoint, isCompletedWithValidResult ? validatedRun : null)
+  const display = isCompletedWithValidResult ? sanitizePredictionDisplay(validatedRun) : null
   const outputs = display ? display.primary.map((row) => ({ label: row.label, value: row.value })) : []
   const legacyOutputs = display ? display.legacy.map((row) => ({ label: row.label, value: row.value })) : []
   const legacyWarning = display?.legacyWarning ?? null
   const provenanceWarning = display?.provenanceWarning ?? null
   const series =
-    isCompletedWithValidResult && run?.resultPoints
-      ? run.resultPoints.map((point) => ({
+    isCompletedWithValidResult && validatedRun?.resultPoints
+      ? validatedRun.resultPoints.map((point) => ({
           concentration: point.concentration,
           concentrationUnit: point.concentrationUnit,
           metric: point.metric,
@@ -1235,7 +1255,7 @@ function SubjectPrediction({
         }))
       : []
   const chart = chartable(series)
-  const primaryMetric = isCompletedWithValidResult ? primaryMetricHighlight(run) : undefined
+  const primaryMetric = isCompletedWithValidResult ? primaryMetricHighlight(validatedRun) : undefined
   const metricCards = prioritizeAssayOutputs(endpoint, outputs)
   const isHippoYap = endpoint === "hippo_yap"
   const isBax = endpoint === "bax"
@@ -1470,7 +1490,7 @@ function SubjectPrediction({
             Targets preserved with this ROS run for study traceability. They did not drive the exploratory ROS index.
           </p>
           {(() => {
-            const storedKeys = readRosOxidativeTargetKeysFromParameters(run?.inputParameters)
+            const storedKeys = readRosOxidativeTargetKeysFromParameters(validatedRun?.inputParameters)
             if (!storedKeys.length) {
               return <p className="dock-note">No oxidative-stress protein targets were selected for this run.</p>
             }
@@ -1708,9 +1728,9 @@ function SubjectPrediction({
               </div>
             ) : null}
 
-            {run?.pathwayEffect ? (
+            {validatedRun?.pathwayEffect ? (
               <p className="dock-note" style={{ marginTop: "0.85rem" }}>
-                {systemCopy(run.pathwayEffect)}
+                {systemCopy(validatedRun.pathwayEffect)}
               </p>
             ) : null}
 
@@ -1921,13 +1941,13 @@ function SubjectPrediction({
         </p>
         {isCompletedWithValidResult ? (
           <Provenance
-            method={systemCopy(run?.source ?? run?.methodType ?? "")}
-            model={systemCopy(run?.methodName ?? "")}
-            version={systemCopy(run?.methodVersion ?? "")}
-            generatedAt={run?.dateGenerated ?? ""}
+            method={systemCopy(validatedRun?.source ?? validatedRun?.methodType ?? "")}
+            model={systemCopy(validatedRun?.methodName ?? "")}
+            version={systemCopy(validatedRun?.methodVersion ?? "")}
+            generatedAt={validatedRun?.dateGenerated ?? ""}
             features={features}
-            assumptions={systemCopy(run?.assumptions ?? "")}
-            acknowledgement={readAcknowledgementFromParameters(run?.inputParameters)}
+            assumptions={systemCopy(validatedRun?.assumptions ?? "")}
+            acknowledgement={readAcknowledgementFromParameters(validatedRun?.inputParameters)}
           />
         ) : (
           <div className="pred-assumption-box">

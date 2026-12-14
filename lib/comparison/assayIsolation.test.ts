@@ -1,11 +1,18 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
+import React from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+// Provide classic JSX runtime global when rendering Next.js TSX components under `tsx --test`
+;(globalThis as unknown as { React: typeof React }).React = React
+import { SubjectPrediction } from "@/components/study/BiologicalPredictionsWorkspace"
 import { INTERPRETATION_SYSTEM_PROMPT } from "@/lib/ai/interpretation-prompt"
 import { buildCancerVsNormalComparison } from "@/lib/comparison/cancerVsNormal"
 import {
   filterBiologicalPredictionJobs,
+  normalizePredictionTabToEndpoint,
   resolveSelectedPredictionJob,
   type FilterablePredictionJob,
+  type PredictionSubject,
 } from "@/lib/predictions/modules"
 import { runPrototype } from "@/lib/predictions/prototype"
 import type { PredictionFeatures } from "@/lib/predictions/types"
@@ -228,5 +235,147 @@ describe("Six-Assay Experimental Data Isolation & Multi-Cell-Line Integrity", ()
     assert.match(INTERPRETATION_SYSTEM_PROMPT, /ROS: intracellular oxidative stress/i)
     assert.match(INTERPRETATION_SYSTEM_PROMPT, /BAX: apoptosis-related/i)
     assert.match(INTERPRETATION_SYSTEM_PROMPT, /Hippo\/YAP: pathway-specific/i)
+  })
+})
+
+describe("Client Video Regression: Rendered SubjectPrediction Detail Panel Isolation", () => {
+  function makePredictionRun(
+    endpoint: PredictionEndpoint,
+    metric: string,
+    value: number,
+    unit: string,
+    conc: number,
+    concUnit: string,
+  ): PredictionRun {
+    return {
+      id: `run-${endpoint}`,
+      studyId: "study-video",
+      endpoint,
+      status: "final",
+      runName: `Phyllanthin ${endpoint.toUpperCase()}`,
+      compoundId: "c-phyllanthin",
+      cellLineId: endpoint === "mtt" || endpoint === "ldh" || endpoint === "ros" ? "cl-hepg2" : undefined,
+      proteinId: endpoint === "bax" ? "p-bax" : endpoint === "hippo_yap" ? "p-yap1" : undefined,
+      methodName: "Exploratory Prototype Model",
+      methodVersion: "1.0",
+      methodType: "exploratory_math",
+      source: "HEPATOTEA exploratory simulation",
+      dateGenerated: "2026-12-15T00:00:00.000Z",
+      evidenceClass: "SIMULATION",
+      outputSummary: `${metric}: ${value} ${unit} at ${conc} ${concUnit}`,
+      outputParameters: {
+        [metric]: `${value} ${unit} at ${conc} ${concUnit}`,
+      },
+      inputParameters: {
+        exploratoryAcknowledgement: {
+          version: "1",
+          acceptedAt: "2026-12-15T00:00:00.000Z",
+          actorId: "server-verified",
+        },
+      },
+      resultPoints: [
+        { concentration: conc / 2, concentrationUnit: concUnit, metric, value: Number((value * 0.6).toFixed(2)), valueUnit: unit },
+        { concentration: conc, concentrationUnit: concUnit, metric, value, valueUnit: unit },
+      ],
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    } as unknown as PredictionRun
+  }
+
+  const subjects: Record<PredictionEndpoint, PredictionSubject> = {
+    dpph: { key: "c-phyllanthin", compoundId: "c-phyllanthin", compoundName: "Phyllanthin", label: "Phyllanthin" },
+    mtt: { key: "c-phyllanthin:cl-hepg2", compoundId: "c-phyllanthin", compoundName: "Phyllanthin", cellLineId: "cl-hepg2", cellLineName: "HepG2", cellLineType: "cancer", label: "Phyllanthin × HepG2" },
+    ldh: { key: "c-phyllanthin:cl-hepg2", compoundId: "c-phyllanthin", compoundName: "Phyllanthin", cellLineId: "cl-hepg2", cellLineName: "HepG2", cellLineType: "cancer", label: "Phyllanthin × HepG2" },
+    ros: { key: "c-phyllanthin:cl-hepg2", compoundId: "c-phyllanthin", compoundName: "Phyllanthin", cellLineId: "cl-hepg2", cellLineName: "HepG2", cellLineType: "cancer", label: "Phyllanthin × HepG2" },
+    bax: { key: "c-phyllanthin:p-bax", compoundId: "c-phyllanthin", compoundName: "Phyllanthin", proteinId: "p-bax", proteinName: "BAX", label: "Phyllanthin × BAX" },
+    hippo_yap: { key: "c-phyllanthin:p-yap1", compoundId: "c-phyllanthin", compoundName: "Phyllanthin", proteinId: "p-yap1", proteinName: "YAP1", label: "Phyllanthin × YAP1" },
+  }
+
+  const distinctSpecs: Array<{
+    tab: string
+    endpoint: PredictionEndpoint
+    expectedHeading: string
+    expectedMetric: string
+    run: PredictionRun
+  }> = [
+    { tab: "dpph", endpoint: "dpph", expectedHeading: "DPPH Antioxidant", expectedMetric: "85.13", run: makePredictionRun("dpph", "DPPH scavenging", 85.13, "%", 100, "µM") },
+    { tab: "mtt", endpoint: "mtt", expectedHeading: "MTT Metabolic Viability", expectedMetric: "61.42", run: makePredictionRun("mtt", "MTT viability", 61.42, "%", 50, "µg/mL") },
+    { tab: "ldh", endpoint: "ldh", expectedHeading: "LDH Membrane-Damage", expectedMetric: "38.91", run: makePredictionRun("ldh", "LDH release index", 38.91, "%", 250, "µg/mL") },
+    { tab: "ros", endpoint: "ros", expectedHeading: "ROS Oxidative-Stress", expectedMetric: "2.14", run: makePredictionRun("ros", "ROS fold-scale", 2.14, "fold-scale", 250, "µg/mL") },
+    { tab: "bax", endpoint: "bax", expectedHeading: "BAX-Target Context", expectedMetric: "44.75", run: makePredictionRun("bax", "BAX context index", 44.75, "index", 250, "µg/mL") },
+    { tab: "hippo-yap", endpoint: "hippo_yap", expectedHeading: "Hippo–YAP Pathway Proxies", expectedMetric: "72.6", run: makePredictionRun("hippo_yap", "YAP–TEAD residual activity", 72.6, "%", 250, "µg/mL") },
+  ]
+
+  it("renders each endpoint's own heading, metrics, and context when switching DPPH -> MTT -> LDH -> ROS -> BAX -> Hippo-YAP", () => {
+    const allJobs = distinctSpecs.map((s) => ({
+      key: `${s.endpoint}:${subjects[s.endpoint].key}`,
+      endpoint: s.endpoint,
+      status: "COMPLETED" as const,
+      subject: subjects[s.endpoint],
+    }))
+    const runsByEndpoint = new Map(distinctSpecs.map((s) => [s.endpoint, s.run]))
+
+    // Simulate stale DPPH selection still sitting in state/storage during tab switching
+    const staleDpphKey = allJobs[0].key
+
+    for (const spec of distinctSpecs) {
+      const activeEp = normalizePredictionTabToEndpoint(spec.tab)
+      assert.equal(activeEp, spec.endpoint)
+
+      const visible = filterBiologicalPredictionJobs(allJobs, { endpointFilter: spec.tab })
+      const resolved = resolveSelectedPredictionJob(visible, staleDpphKey, activeEp)
+      assert.ok(resolved, `Tab ${spec.tab} must resolve a job`)
+      assert.equal(resolved.endpoint, spec.endpoint)
+
+      const html = renderToStaticMarkup(
+        React.createElement(SubjectPrediction, {
+          studyId: "study-video",
+          endpoint: resolved.endpoint,
+          subject: resolved.subject,
+          proteins: [],
+          docking: [],
+          admet: [],
+          run: runsByEndpoint.get(resolved.endpoint),
+          running: false,
+          runError: null,
+          batch: null,
+          onRun: () => {},
+          onLibrary: () => {},
+        }),
+      )
+
+      assert.ok(html.includes(spec.expectedHeading), `Tab ${spec.tab} must render heading "${spec.expectedHeading}"`)
+      assert.ok(html.includes(spec.expectedMetric), `Tab ${spec.tab} must render its own metric "${spec.expectedMetric}"`)
+
+      if (spec.endpoint !== "dpph") {
+        assert.equal(html.includes("DPPH Antioxidant"), false, `Tab ${spec.tab} must NEVER render DPPH heading`)
+        assert.equal(html.includes("85.13"), false, `Tab ${spec.tab} must NEVER render DPPH metric 85.13`)
+      }
+    }
+  })
+
+  it("rejects a mismatched DPPH run at the SubjectPrediction rendering boundary", () => {
+    const dpphRun = distinctSpecs[0].run
+    const html = renderToStaticMarkup(
+      React.createElement(SubjectPrediction, {
+        studyId: "study-video",
+        endpoint: "mtt",
+        subject: subjects.mtt,
+        proteins: [],
+        docking: [],
+        admet: [],
+        // Deliberately pass a mismatched DPPH run into an MTT detail panel
+        run: dpphRun,
+        running: false,
+        runError: null,
+        batch: null,
+        onRun: () => {},
+        onLibrary: () => {},
+      }),
+    )
+
+    assert.ok(html.includes("MTT Metabolic Viability"))
+    assert.equal(html.includes("DPPH Antioxidant"), false)
+    assert.equal(html.includes("85.13"), false, "Mismatched DPPH metric must never render inside MTT detail panel")
   })
 })
