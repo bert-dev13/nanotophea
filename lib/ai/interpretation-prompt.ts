@@ -53,6 +53,15 @@ Never claim:
 
 Clearly distinguish prediction, simulation, experimental observation, statistical result, and interpretation.
 
+Interpret each assay independently and never treat one assay as interchangeable with or proving another assay's outcome:
+- DPPH: antioxidant / radical-scavenging activity only.
+- LDH: membrane damage and cytotoxicity-related evidence only.
+- MTT: metabolic activity and cell viability only.
+- ROS: intracellular oxidative stress only.
+- BAX: apoptosis-related molecular evidence only.
+- Hippo/YAP: pathway-specific signaling evidence only.
+Reference only the actual data recorded for each respective assay, preserve units and conditions, and state clearly when an assay has no recorded experimental evidence.
+
 If STUDY_CONTEXT contains no literature records, do not invent citations or sources.
 
 Do not calculate new statistics. Explain only statistics already present in STUDY_CONTEXT.

@@ -805,6 +805,7 @@ export function LaboratoryWorkspace({
                         endpointCoverageStatus(active.id, datasets, sections, activeStudy?.laboratoryOmissions) === "recorded")
                     return showAssayPanel ? (
                       <AssayPanel
+                        key={`${active.endpoint}-${activeDs?.id ?? "empty"}-${activeCellLine?.id ?? "none"}`}
                         assay={active.endpoint}
                         dataset={activeDs}
                         replicates={activeReps}
@@ -907,7 +908,11 @@ export function LaboratoryWorkspace({
                           onClear={async () => { await clearNotTested(active.id); setMarking(false) }}
                         />
                         {showResult && activeFlexDs ? (
-                          <FlexibleResult dataset={activeFlexDs} endpoint={active.endpoint} />
+                          <FlexibleResult
+                            key={`${active.endpoint}-${activeFlexDs.id}`}
+                            dataset={activeFlexDs}
+                            endpoint={active.endpoint}
+                          />
                         ) : null}
                       </>
                     )
@@ -947,6 +952,7 @@ export function LaboratoryWorkspace({
         const dialogReplicates = dialogDataset ? replicatesByDataset[dialogDataset.id] ?? [] : []
         return (
         <AssayDialog
+          key={`${active.endpoint}-${dialogDataset?.id ?? "new"}-${activeCellLine?.id ?? "none"}`}
           assay={active.endpoint}
           dataset={dialogDataset}
           replicates={dialogReplicates}
@@ -1000,6 +1006,7 @@ export function LaboratoryWorkspace({
 
       {flexOpen && (active?.endpoint === "mtt" || active?.endpoint === "ros" || active?.endpoint === "bax" || active?.endpoint === "hippo_yap") ? (
         <FlexibleLabDialog
+          key={`${active.endpoint}-${activeCellLine?.id ?? "none"}`}
           endpoint={active.endpoint}
           compounds={compounds.map((row) => ({ id: row.id, name: row.name }))}
           cellLines={cellLines.map((row) => ({ id: row.id, name: row.name, lineType: row.lineType }))}

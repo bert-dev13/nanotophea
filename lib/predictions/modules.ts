@@ -264,3 +264,21 @@ export function filterBiologicalPredictionJobs<T extends FilterablePredictionJob
   })
 }
 
+/**
+ * Resolves the active detail-panel job strictly from the visible filtered list.
+ * CRITICAL: Never falls back to `allJobs[0]` (e.g. DPPH) when a specific endpoint
+ * tab (LDH, MTT, ROS, BAX, Hippo–YAP) or filter is active — doing so would display
+ * DPPH results under another assay's tab.
+ */
+export function resolveSelectedPredictionJob<T extends { key: string; endpoint: PredictionEndpoint }>(
+  visibleJobs: T[],
+  selectedJobKey: string,
+): T | null {
+  if (visibleJobs.length === 0) return null
+  if (selectedJobKey) {
+    const match = visibleJobs.find((j) => j.key === selectedJobKey)
+    if (match) return match
+  }
+  return visibleJobs[0] ?? null
+}
+

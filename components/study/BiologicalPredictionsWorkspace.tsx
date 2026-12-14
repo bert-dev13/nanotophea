@@ -51,6 +51,7 @@ import {
   moduleIncluded,
   predictionProgress,
   resolvePredictionStatus,
+  resolveSelectedPredictionJob,
   runMatchesSubject,
   subjectsForModule,
   type PredictionJobStatus,
@@ -337,14 +338,16 @@ export function BiologicalPredictionsWorkspace({
   const [endpointFilter, setEndpointFilter] = useState<string>(tab || "all")
 
   useEffect(() => {
-    if (tab) {
+    if (tab && tab !== endpointFilter) {
       setEndpointFilter(tab)
+      setSelectedJobKey("")
     }
   }, [tab])
 
   const handleTab = useCallback(
     (newTab: string) => {
       setEndpointFilter(newTab)
+      setSelectedJobKey("")
       if (onTabAction) onTabAction(newTab)
       if (onTabChange) onTabChange(newTab)
     },
@@ -490,13 +493,10 @@ export function BiologicalPredictionsWorkspace({
     return filtered.filter((j) => j.subject.cellLineType === cellLineFilter)
   }, [allJobs, endpointFilter, filter, cellLineFilter, query, getJobStatus])
 
-  const selectedJob = useMemo(() => {
-    if (selectedJobKey) {
-      const match = allJobs.find((j) => j.key === selectedJobKey)
-      if (match) return match
-    }
-    return visibleJobs[0] ?? allJobs[0] ?? null
-  }, [allJobs, visibleJobs, selectedJobKey])
+  const selectedJob = useMemo(
+    () => resolveSelectedPredictionJob(visibleJobs, selectedJobKey),
+    [visibleJobs, selectedJobKey],
+  )
 
   useEffect(() => {
     if (selectedJob && selectedJob.key !== selectedJobKey) {
@@ -1069,7 +1069,13 @@ export function BiologicalPredictionsWorkspace({
                 onRun={() => requestExploratoryRun([selectedJob])}
                 onLibrary={() => setMobilePane("library")}
               />
-            ) : null}
+            ) : (
+              <article className="phyto-detail">
+                <p className="dock-note">
+                  No prediction subjects are available for the selected assay filter.
+                </p>
+              </article>
+            )}
           </div>
 
           <footer className="phyto-nav" style={{ marginTop: "1.5rem" }}>

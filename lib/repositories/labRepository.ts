@@ -218,6 +218,10 @@ export async function updateLabDataset(
 ): Promise<LabDataset> {
   const existing = await getLabDataset(studyId, id)
   if (!existing) throw new Error("Dataset not found")
+  const incomingAssay = patch.assayType ?? patch.assay
+  if (incomingAssay && incomingAssay !== existing.assayType) {
+    throw new Error("Cannot change assay type when updating a laboratory dataset.")
+  }
 
   const now = new Date().toISOString()
   const fields: string[] = ["updated_at = ?", "updated_by = ?"]

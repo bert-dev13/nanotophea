@@ -1,0 +1,232 @@
+import assert from "node:assert/strict"
+import { describe, it } from "node:test"
+import { INTERPRETATION_SYSTEM_PROMPT } from "@/lib/ai/interpretation-prompt"
+import { buildCancerVsNormalComparison } from "@/lib/comparison/cancerVsNormal"
+import {
+  filterBiologicalPredictionJobs,
+  resolveSelectedPredictionJob,
+  type FilterablePredictionJob,
+} from "@/lib/predictions/modules"
+import { runPrototype } from "@/lib/predictions/prototype"
+import type { PredictionFeatures } from "@/lib/predictions/types"
+import type { CellLineRecord, LabDataset, PredictionEndpoint, PredictionRun } from "@/lib/domain/models"
+
+const ALL_SIX: PredictionEndpoint[] = ["dpph", "ldh", "mtt", "ros", "bax", "hippo_yap"]
+
+function makeJob(endpoint: PredictionEndpoint, id: string, label: string): FilterablePredictionJob & { key: string } {
+  return {
+    key: `${endpoint}:${id}`,
+    endpoint,
+    status: "COMPLETED",
+    subject: {
+      label,
+      compoundName: "Quercetin",
+      ...(endpoint === "ldh" || endpoint === "mtt" || endpoint === "ros"
+        ? { cellLineId: "cl-hepg2", cellLineName: "HepG2", cellLineType: "cancer" as const }
+        : {}),
+      ...(endpoint === "bax" || endpoint === "hippo_yap" ? { proteinName: endpoint === "bax" ? "BAX" : "YAP1" } : {}),
+    },
+  }
+}
+
+describe("Client Bug Regression: Stage 04 Tab Switching Never Leaks DPPH into Other Assays", () => {
+  const allJobs = [
+    makeJob("dpph", "c1", "Quercetin"),
+    makeJob("mtt", "c1:cl-hepg2", "Quercetin × HepG2"),
+    makeJob("ldh", "c1:cl-hepg2", "Quercetin × HepG2"),
+    makeJob("ros", "c1:cl-hepg2", "Quercetin × HepG2"),
+    makeJob("bax", "c1:p-bax", "Quercetin × BAX"),
+    makeJob("hippo_yap", "c1:p-yap", "Quercetin × YAP1"),
+  ]
+
+  it("switches selectedJob to each endpoint's own job even when selectedJobKey still points to DPPH", () => {
+    const staleDpphKey = "dpph:c1"
+    const tabs: Array<{ tab: string; expected: PredictionEndpoint }> = [
+      { tab: "dpph", expected: "dpph" },
+      { tab: "mtt", expected: "mtt" },
+      { tab: "ldh", expected: "ldh" },
+      { tab: "ros", expected: "ros" },
+      { tab: "bax", expected: "bax" },
+      { tab: "hippo-yap", expected: "hippo_yap" },
+    ]
+
+    for (const { tab, expected } of tabs) {
+      const visible = filterBiologicalPredictionJobs(allJobs, { endpointFilter: tab, statusFilter: "all" })
+      const selected = resolveSelectedPredictionJob(visible, staleDpphKey)
+      assert.ok(selected, `Expected a job for tab ${tab}`)
+      assert.equal(
+        selected.endpoint,
+        expected,
+        `Tab "${tab}" must show "${expected}" job, never "${selected.endpoint}" (DPPH leak!)`,
+      )
+    }
+  })
+
+  it("returns null instead of falling back to DPPH when an endpoint tab has no jobs", () => {
+    const dpphOnly = [makeJob("dpph", "c1", "Quercetin")]
+    for (const tab of ["ldh", "mtt", "ros", "bax", "hippo-yap"]) {
+      const visible = filterBiologicalPredictionJobs(dpphOnly, { endpointFilter: tab, statusFilter: "all" })
+      const selected = resolveSelectedPredictionJob(visible, "dpph:c1")
+      assert.equal(selected, null, `Empty tab "${tab}" must return null, never fall back to DPPH`)
+    }
+  })
+
+  it("produces six distinct endpoint outputs and metrics from prototype runners", () => {
+    const baseFeatures: PredictionFeatures = {
+      studyId: "study-iso-1",
+      phytochemicalId: "c1",
+      phytochemicalName: "Quercetin",
+      pubchemCid: 5280343,
+      molecularWeight: 302.24,
+      formula: "C15H10O7",
+      cellLineId: "cl-hepg2",
+      cellLineName: "HepG2",
+      targetProteinIds: ["p-bax"],
+      docking: [{ proteinId: "p-yap", proteinName: "YAP1", affinityKcalMol: -8.1 }],
+      admeDescriptors: {},
+    }
+
+    const signatures = new Set<string>()
+    for (const ep of ALL_SIX) {
+      const result = runPrototype(ep, baseFeatures)
+      assert.equal(result.status, "ok", `Expected ok simulation result for ${ep}`)
+      if (result.status !== "ok") continue
+      assert.equal(result.endpoint, ep)
+      const sig = JSON.stringify({
+        endpoint: result.endpoint,
+        modelName: result.modelName,
+        firstMetric: result.series[0]?.metric,
+        outputs: Object.keys(result.outputs),
+      })
+      assert.ok(!signatures.has(sig), `Endpoint ${ep} produced a duplicate signature matching another assay`)
+      signatures.add(sig)
+    }
+    assert.equal(signatures.size, 6)
+  })
+})
+
+describe("Six-Assay Experimental Data Isolation & Multi-Cell-Line Integrity", () => {
+  const hepg2: CellLineRecord = {
+    id: "cl-hepg2",
+    studyId: "study-iso-1",
+    name: "HepG2",
+    lineType: "cancer",
+    referenceIds: [],
+    isPrimaryExperimental: true,
+    provenance: { evidenceClass: "REFERENCE" },
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    createdBy: "u1",
+    updatedBy: "u1",
+  }
+  const thle2: CellLineRecord = {
+    ...hepg2,
+    id: "cl-thle2",
+    name: "THLE-2",
+    lineType: "normal",
+    isPrimaryExperimental: false,
+  }
+
+  function lab(
+    id: string,
+    assayType: LabDataset["assayType"],
+    cellLine: CellLineRecord | null,
+    ic50Val: number,
+    obsVal: number,
+  ): LabDataset {
+    return {
+      id,
+      studyId: "study-iso-1",
+      assay: assayType,
+      assayType,
+      endpointType: assayType === "dpph" || assayType === "ldh" || assayType === "mtt" || assayType === "ros" || assayType === "bax" || assayType === "hippo_yap" ? assayType : undefined,
+      datasetName: `${assayType.toUpperCase()} ${cellLine?.name ?? "Cell-Free"}`,
+      cellLineId: cellLine?.id,
+      cellLineName: cellLine?.name,
+      laboratoryName: "Verification Lab",
+      datePerformed: "2026-06-01",
+      protocolReference: `${assayType.toUpperCase()} protocol`,
+      outsourcedLab: false,
+      treatmentSummaries: [],
+      observations: [
+        {
+          treatment: "Treatment",
+          concentration: "100",
+          unit: "µg/mL",
+          parameter: `${assayType}_metric`,
+          replicates: [obsVal, obsVal + 1],
+          mean: obsVal + 0.5,
+          sd: 0.71,
+        },
+      ],
+      ic50: { value: ic50Val, unit: "µg/mL", method: "4PL", dataClass: "DERIVED_FROM_EXPERIMENTAL" },
+      status: "final",
+      provenance: { evidenceClass: "EXPERIMENTAL" },
+      createdAt: "2026-06-01T00:00:00Z",
+      updatedAt: "2026-06-01T00:00:00Z",
+      createdBy: "u1",
+      updatedBy: "u1",
+    }
+  }
+
+  it("keeps DPPH completely excluded from cellular comparisons and preserves 5 distinct cellular endpoints per cell line", () => {
+    const datasets: LabDataset[] = [
+      lab("d-dpph", "dpph", null, 25, 88),
+      lab("d-ldh-c", "ldh", hepg2, 110, 61),
+      lab("d-ldh-n", "ldh", thle2, 440, 12),
+      lab("d-mtt-c", "mtt", hepg2, 95, 42),
+      lab("d-mtt-n", "mtt", thle2, 380, 89),
+      lab("d-ros-c", "ros", hepg2, 150, 210),
+      lab("d-bax-c", "bax", hepg2, 175, 3.4),
+      lab("d-yap-c", "hippo_yap", hepg2, 200, 0.45),
+    ]
+
+    const cmp = buildCancerVsNormalComparison({
+      cellLines: [hepg2, thle2],
+      predictions: [] as PredictionRun[],
+      datasets,
+    })
+
+    // DPPH must never appear in cellular experimental summaries
+    assert.equal(cmp.experimentalByModel.cancer.some((e) => (e.endpoint as string) === "dpph"), false)
+    assert.equal(cmp.experimentalByModel.normal.some((e) => (e.endpoint as string) === "dpph"), false)
+
+    // All 5 cellular endpoints on HepG2 must retain their own distinct IC50s (never 25 from DPPH)
+    const cancerByEp = new Map(cmp.experimentalByModel.cancer.map((e) => [e.endpoint, e.ic50Value]))
+    assert.equal(cancerByEp.get("ldh"), 110)
+    assert.equal(cancerByEp.get("mtt"), 95)
+    assert.equal(cancerByEp.get("ros"), 150)
+    assert.equal(cancerByEp.get("bax"), 175)
+    assert.equal(cancerByEp.get("hippo_yap"), 200)
+
+    // Normal THLE-2 must retain its own distinct IC50s and only have LDH + MTT (not ROS/BAX/Hippo-YAP)
+    const normalByEp = new Map(cmp.experimentalByModel.normal.map((e) => [e.endpoint, e.ic50Value]))
+    assert.equal(normalByEp.get("ldh"), 440)
+    assert.equal(normalByEp.get("mtt"), 380)
+    assert.equal(normalByEp.get("ros"), undefined)
+    assert.equal(normalByEp.get("bax"), undefined)
+    assert.equal(normalByEp.get("hippo_yap"), undefined)
+  })
+
+  it("never inherits DPPH experimental data when other assays are missing", () => {
+    const dpphOnly = [lab("d-dpph", "dpph", null, 25, 88)]
+    const cmp = buildCancerVsNormalComparison({
+      cellLines: [hepg2, thle2],
+      predictions: [],
+      datasets: dpphOnly,
+    })
+    assert.equal(cmp.experimentalByModel.cancer.length, 0)
+    assert.equal(cmp.experimentalByModel.normal.length, 0)
+    assert.equal(cmp.selectivityAssessments.length, 0)
+  })
+
+  it("enforces per-assay scientific independence in Stage 06 AI interpretation prompt", () => {
+    assert.match(INTERPRETATION_SYSTEM_PROMPT, /Interpret each assay independently/i)
+    assert.match(INTERPRETATION_SYSTEM_PROMPT, /DPPH: antioxidant/i)
+    assert.match(INTERPRETATION_SYSTEM_PROMPT, /LDH: membrane damage/i)
+    assert.match(INTERPRETATION_SYSTEM_PROMPT, /MTT: metabolic activity/i)
+    assert.match(INTERPRETATION_SYSTEM_PROMPT, /ROS: intracellular oxidative stress/i)
+    assert.match(INTERPRETATION_SYSTEM_PROMPT, /BAX: apoptosis-related/i)
+    assert.match(INTERPRETATION_SYSTEM_PROMPT, /Hippo\/YAP: pathway-specific/i)
+  })
+})
