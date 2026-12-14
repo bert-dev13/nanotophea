@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writ
 import https from "node:https"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { syncGitRepository } from "./git-sync.mjs"
 import { setupAdmeEnvironment } from "./setup-adme.mjs"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -87,12 +88,26 @@ function computeSha256(filePath) {
 // MAIN SETUP
 // -----------------------------------------------------------------------------
 async function main() {
+  const args = new Set(process.argv.slice(2))
+  if (args.has("--help") || args.has("-h")) {
+    console.log("")
+    console.log("HEPATOTEA Setup Usage:")
+    console.log("  ./setup.bat              Sync with origin/main (safely stops if tracked files are modified) and set up environment")
+    console.log("  ./setup.bat --stash      Back up modified tracked files to .local-backups/ + git stash, then sync and set up")
+    console.log("  ./setup.bat --skip-git   Skip Git synchronization (offline/local-only; does not update source from origin/main)")
+    console.log("")
+    process.exit(0)
+  }
+
+  const allowStash = args.has("--stash")
+  const skipGit = args.has("--skip-git")
+
   printHeader("HEPATOTEA: Cross-Device Environment Setup")
 
   // =============================================================================
-  // [1/7] Node.js & npm
+  // [1/8] Node.js & npm
   // =============================================================================
-  printStep("1/7", "Verifying Node.js & npm Runtime")
+  printStep("1/8", "Verifying Node.js & npm Runtime")
   const nodeVer = process.version
   const nodeMajor = parseInt(nodeVer.replace(/^v/, "").split(".")[0], 10)
   if (nodeMajor < 18) {
@@ -111,9 +126,47 @@ async function main() {
   logOk(`npm package manager: v${(npmRes.stdout || "").trim()}`)
 
   // =============================================================================
-  // [2/7] Environment Configuration (.env.local)
+  // [2/8] Safe Git Synchronization (origin/main)
   // =============================================================================
-  printStep("2/7", "Checking Environment Configuration (.env.local)")
+  printStep("2/8", "Synchronizing HEPATOTEA Source Code (Git origin/main)")
+  const gitResult = await syncGitRepository({
+    cwd: root,
+    remote: "origin",
+    branch: "main",
+    skipGit,
+    allowStash,
+  })
+
+  if (!gitResult.ok) {
+    logFail(gitResult.message)
+    if (gitResult.instructions) {
+      console.error("")
+      for (const line of gitResult.instructions.split(/\r?\n/)) {
+        console.error(`  ${line}`)
+      }
+      console.error("")
+    }
+    console.error("\x1b[31m===============================================================================\x1b[0m")
+    console.error("\x1b[31m  HEPATOTEA SETUP STOPPED — Source code was NOT synchronized with origin/main\x1b[0m")
+    console.error("\x1b[31m===============================================================================\x1b[0m")
+    console.error("")
+    process.exit(1)
+  }
+
+  if (gitResult.skipped) {
+    logWarn(gitResult.message)
+  } else {
+    if (gitResult.stashed) {
+      logOk(`Backed up modified tracked files to: ${gitResult.backupDir}`)
+      logOk("Stashed modified tracked files safely (inspect anytime with: git stash list).")
+    }
+    logOk(gitResult.message)
+  }
+
+  // =============================================================================
+  // [3/8] Environment Configuration (.env.local)
+  // =============================================================================
+  printStep("3/8", "Checking Environment Configuration (.env.local)")
   const envFile = path.join(root, ".env.local")
   const artifactsDir = path.join(root, ".docking-artifacts")
   if (!existsSync(artifactsDir)) {
@@ -139,9 +192,9 @@ async function main() {
   }
 
   // =============================================================================
-  // [3/7] Node Dependencies (node_modules)
+  // [4/8] Node Dependencies (node_modules)
   // =============================================================================
-  printStep("3/7", "Checking Node.js Dependencies")
+  printStep("4/8", "Checking Node.js Dependencies")
   const nodeModulesDir = path.join(root, "node_modules")
   const packageLock = path.join(root, "package-lock.json")
   let needsInstall = false
@@ -170,9 +223,9 @@ async function main() {
   }
 
   // =============================================================================
-  // [4/7] Database Connection & Migrations
+  // [5/8] Database Connection & Migrations
   // =============================================================================
-  printStep("4/7", "Verifying Database Connection & Running Migrations")
+  printStep("5/8", "Verifying Database Connection & Running Migrations")
   logInfo("Ensuring database server is ready and 'nanotophea_db' exists...")
   const ensureDbRes = spawnSync(npxCmd, ["tsx", "scripts/ensure-db.ts"], {
     cwd: root,
@@ -246,9 +299,9 @@ async function main() {
   }
 
   // =============================================================================
-  // [5/7] Python Scientific Environment (.adme-venv)
+  // [6/8] Python Scientific Environment (.adme-venv)
   // =============================================================================
-  printStep("5/7", "Verifying Python Scientific Environment (.adme-venv)")
+  printStep("6/8", "Verifying Python Scientific Environment (.adme-venv)")
   const admeOk = await setupAdmeEnvironment()
   if (!admeOk) {
     logFail("Failed to configure Python scientific environment.", "Ensure Python 3.11 is installed.")
@@ -256,9 +309,9 @@ async function main() {
   }
 
   // =============================================================================
-  // [6/7] AutoDock Vina & Docking Toolchain
+  // [7/8] AutoDock Vina & Docking Toolchain
   // =============================================================================
-  printStep("6/7", "Verifying AutoDock Vina & Molecular Docking Toolchain")
+  printStep("7/8", "Verifying AutoDock Vina & Molecular Docking Toolchain")
   const vinaDir = path.join(root, "tools", "vina")
   const vinaBin = path.join(vinaDir, isWin ? "vina.exe" : "vina")
 
@@ -302,9 +355,9 @@ async function main() {
   }
 
   // =============================================================================
-  // [7/7] Final Verification (Real ADME + Real Docking Tests)
+  // [8/8] Final Verification (Real ADME + Real Docking Tests)
   // =============================================================================
-  printStep("7/7", "Executing Real Scientific Integration Tests")
+  printStep("8/8", "Executing Real Scientific Integration Tests")
 
   logInfo("Running real AutoDock Vina docking integration test...")
   const dockTest = spawnSync(process.execPath, ["scripts/verify-docking.mjs"], { cwd: root, encoding: "utf8", windowsHide: true })
@@ -336,6 +389,11 @@ async function main() {
   console.log("\x1b[32m===============================================================================\x1b[0m")
   console.log("")
   console.log("  Node.js ........... \x1b[32m✓\x1b[0m")
+  if (gitResult.skipped) {
+    console.log("  Git Sync .......... \x1b[33m! Skipped (--skip-git; local tree not synced to origin/main)\x1b[0m")
+  } else {
+    console.log(`  Git Sync .......... \x1b[32m✓\x1b[0m origin/main (${gitResult.shortCommit})`)
+  }
   console.log("  Database .......... \x1b[32m✓\x1b[0m")
   console.log("  Python ............ \x1b[32m✓\x1b[0m")
   console.log("  RDKit ............. \x1b[32m✓\x1b[0m")

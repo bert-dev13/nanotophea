@@ -28,3 +28,4 @@ logs/
 .claude-replay.*
 .tmp-*
 _migrate/
+.local-backups/
