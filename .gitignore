@@ -29,3 +29,8 @@ logs/
 .tmp-*
 _migrate/
 .local-backups/
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class

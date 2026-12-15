@@ -220,7 +220,20 @@ export async function syncGitRepository(options) {
 
     // Safe backup on disk + tracked-only git stash (never touches untracked/ignored files)
     const stamp = makeBackupTimestamp()
-    backupInfo = backupTrackedFiles(cwd, dirtyFiles, stamp)
+    try {
+      backupInfo = backupTrackedFiles(cwd, dirtyFiles, stamp)
+    } catch (err) {
+      return {
+        ok: false,
+        skipped: false,
+        synced: false,
+        reason: "backup_failed",
+        dirtyFiles,
+        message: `Failed to back up local changes before stashing: ${err instanceof Error ? err.message : String(err)}`,
+        instructions:
+          "Setup stopped before stashing or pulling so no local changes were lost. Check disk space and file permissions, then re-run `./setup.bat --stash`.",
+      }
+    }
     const stashRes = runGit(cwd, [
       "stash",
       "push",

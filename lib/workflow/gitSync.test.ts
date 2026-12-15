@@ -29,7 +29,11 @@ function createCrossDeviceFixture() {
   git(authorDir, ["config", "user.email", "author@example.com"])
   git(authorDir, ["checkout", "-B", "main"])
 
-  writeFileSync(path.join(authorDir, ".gitignore"), ".env.local\n.docking-artifacts/\n.local-backups/\n", "utf8")
+  writeFileSync(
+    path.join(authorDir, ".gitignore"),
+    ".env.local\n.docking-artifacts/\n.local-backups/\n__pycache__/\n*.py[cod]\n*$py.class\n",
+    "utf8",
+  )
   writeFileSync(path.join(authorDir, ".env.example"), "MYSQL_HOST=localhost\nMYSQL_PORT=3306\n", "utf8")
   writeFileSync(path.join(authorDir, "next.config.ts"), "export default { reactStrictMode: true }\n", "utf8")
   git(authorDir, ["add", "."])
@@ -197,6 +201,86 @@ describe("Cross-Device Git Update & Setup Synchronization", () => {
       assert.equal(result.reason, "pull_failed")
       assert.equal(git(fx.clientDir, ["rev-parse", "HEAD"]), localSha)
       assert.equal(existsSync(path.join(fx.clientDir, "local-note.txt")), true)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it("Scenario 5 (Modified tracked Python cache file): blocks safely by default and recovers cleanly with --stash", async () => {
+    const fx = createCrossDeviceFixture()
+    try {
+      // Simulate a legacy commit where a .pyc file was force-tracked before untracking
+      const pycacheRel = path.join("services", "admet-api", "__pycache__", "app.cpython-311.pyc")
+      const authorPyc = path.join(fx.authorDir, pycacheRel)
+      mkdirSync(path.dirname(authorPyc), { recursive: true })
+      writeFileSync(authorPyc, "old-bytecode-v1", "utf8")
+      git(fx.authorDir, ["add", "-f", pycacheRel])
+      git(fx.authorDir, ["commit", "-m", "Legacy tracked pyc"])
+      git(fx.authorDir, ["push", "origin", "main"])
+
+      // Client pulls legacy commit, then Python regenerates the tracked .pyc locally
+      git(fx.clientDir, ["pull", "--ff-only", "origin", "main"])
+      const clientPyc = path.join(fx.clientDir, pycacheRel)
+      writeFileSync(clientPyc, "regenerated-local-bytecode-v2", "utf8")
+
+      // Upstream now untracks the .pyc file (matching our permanent fix)
+      git(fx.authorDir, ["rm", "--cached", pycacheRel])
+      git(fx.authorDir, ["commit", "-m", "Untrack Python bytecode cache"])
+      git(fx.authorDir, ["push", "origin", "main"])
+      const fixedRemoteSha = git(fx.authorDir, ["rev-parse", "HEAD"])
+
+      // Default run stops safely and reports the tracked .pyc file
+      const blocked = await syncGitRepository({
+        cwd: fx.clientDir,
+        remote: "origin",
+        branch: "main",
+        interactive: false,
+      })
+      assert.equal(blocked.ok, false)
+      assert.equal(blocked.reason, "dirty_working_tree")
+      assert.ok(blocked.dirtyFiles.some((f: string) => f.includes("app.cpython-311.pyc")))
+
+      // Running with --stash safely backs up + stashes and syncs to the untracked commit
+      const synced = await syncGitRepository({
+        cwd: fx.clientDir,
+        remote: "origin",
+        branch: "main",
+        allowStash: true,
+        interactive: false,
+      })
+      assert.equal(synced.ok, true)
+      assert.equal(synced.synced, true)
+      assert.equal(synced.stashed, true)
+      assert.equal(synced.commit, fixedRemoteSha)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it("Scenario 6 (Untracked/ignored Python cache files): regenerated __pycache__/*.pyc never blocks git pull", async () => {
+    const fx = createCrossDeviceFixture()
+    try {
+      // Simulate Python running ADMET/docking services locally and generating __pycache__ files
+      const pyc1 = path.join(fx.clientDir, "services", "admet-api", "__pycache__", "app.cpython-311.pyc")
+      const pyc2 = path.join(fx.clientDir, "services", "docking", "__pycache__", "worker.cpython-314.pyc")
+      mkdirSync(path.dirname(pyc1), { recursive: true })
+      mkdirSync(path.dirname(pyc2), { recursive: true })
+      writeFileSync(pyc1, "runtime-bytecode-1", "utf8")
+      writeFileSync(pyc2, "runtime-bytecode-2", "utf8")
+
+      const result = await syncGitRepository({
+        cwd: fx.clientDir,
+        remote: "origin",
+        branch: "main",
+        interactive: false,
+      })
+
+      assert.equal(result.ok, true)
+      assert.equal(result.synced, true)
+      assert.equal(result.commit, fx.latestRemoteSha)
+      // Generated local cache files remain ignored and undisturbed
+      assert.equal(existsSync(pyc1), true)
+      assert.equal(existsSync(pyc2), true)
     } finally {
       fx.cleanup()
     }
